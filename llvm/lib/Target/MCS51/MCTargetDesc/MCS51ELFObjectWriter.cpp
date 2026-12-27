@@ -44,6 +44,8 @@ protected:
       return ELF::R_8051_NONE;
     }
     switch (Fixup.getKind()) {
+    case FK_NONE:
+      return ELF::R_8051_NONE;
     case MCS51::fixup_8:
     case FK_Data_1:
       return ELF::R_8051_8;
@@ -70,6 +72,14 @@ protected:
       return ELF::R_8051_LO8;
     case MCS51::fixup_hi8:
       return ELF::R_8051_HI8;
+    case MCS51::fixup_bit8:
+      return ELF::R_8051_BIT8;
+    case MCS51::fixup_bank8:
+      return ELF::R_8051_BANK8;
+    case MCS51::fixup_24:
+      return ELF::R_8051_24;
+    case MCS51::fixup_pcrel8:
+      return ELF::R_8051_PCREL8;
     default:
       reportError(Fixup.getLoc(), "unsupported MCS-51 relocation");
       return ELF::R_8051_NONE;

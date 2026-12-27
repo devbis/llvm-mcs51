@@ -199,11 +199,14 @@ RelExpr MCS51::getRelExpr(RelType type, const Symbol &, const uint8_t *) const {
   case R_8051_HI8_XDATA:
   case R_8051_LO8_CODE:
   case R_8051_HI8_CODE:
+  case R_8051_BIT8:
+  case R_8051_BANK8:
   case R_8051_16:
   case R_8051_16_BE:
   case R_8051_DPTR16:
   case R_8051_DPTR16_XDATA:
   case R_8051_DPTR16_CODE:
+  case R_8051_24:
     return R_ABS;
   case R_8051_PCREL8:
     return R_PC;
@@ -420,6 +423,26 @@ void MCS51::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
   case R_8051_LO8_CODE:
     *loc = static_cast<uint8_t>(val);
     break;
+  case R_8051_BIT8: {
+    // The IAR virtual-bit register is specified as a byte address in the
+    // bit-addressable DATA area. Its bit address wraps after multiplying the
+    // byte address by eight; the RELA addend is already a bit offset.
+    uint64_t Base = val - rel.addend;
+    uint64_t BitAddress = (Base * 8 + rel.addend) & 0xff;
+    checkUInt(ctx, loc, BitAddress, 7, rel);
+    *loc = static_cast<uint8_t>(BitAddress);
+    break;
+  }
+  case R_8051_BANK8:
+    checkUInt(ctx, loc, val, 8, rel);
+    *loc = val;
+    break;
+  case R_8051_24:
+    checkUInt(ctx, loc, val, 24, rel);
+    loc[0] = static_cast<uint8_t>(val);
+    loc[1] = static_cast<uint8_t>(val >> 8);
+    loc[2] = static_cast<uint8_t>(val >> 16);
+    break;
   case R_8051_16:
     checkUInt(ctx, loc, val, 16, rel);
     write16le(loc, val);
@@ -498,7 +521,8 @@ void MCS51::relocateAlloc(InputSection &sec, uint8_t *buf) const {
     }
     bool isBankThunk = sec.name.starts_with(".text.bankthunks.");
     bool isAutoBankThunk = sec.name.starts_with(".text.autobankthunks.");
-    if (rel.sym && !isBankThunk && !isAutoBankThunk)
+    if (rel.sym && rel.type != R_8051_24 && rel.type != R_8051_BANK8 &&
+        !isBankThunk && !isAutoBankThunk)
       if (const Defined *direct =
               getCommonTargetOfExternalBankThunk(ctx, *rel.sym))
         val = direct->getVA(ctx, rel.addend);
@@ -520,7 +544,15 @@ void MCS51::relocateAlloc(InputSection &sec, uint8_t *buf) const {
       if (targetInput && (targetInput->flags & SHF_EXECINSTR))
         targetBank = getMCS51CodeBank(targetInput->getOutputSection());
     }
-    if (rel.sym && rel.sym->isFunc()) {
+    if ((rel.type == R_8051_24 || rel.type == R_8051_BANK8) && rel.sym) {
+      if (rel.type == R_8051_BANK8) {
+        relocate(loc, rel, targetBank);
+        continue;
+      }
+      val = (static_cast<uint64_t>(targetBank) << 16) | (val & 0xffff);
+      relocate(loc, rel, val);
+      continue;
+    }
       unsigned callerBank = getMCS51CodeBank(sec.getOutputSection());
       if (rel.type == R_8051_11 && targetBank != callerBank)
         Err(ctx) << "MCS-51 AJMP/ACALL cannot cross from bank " << callerBank
