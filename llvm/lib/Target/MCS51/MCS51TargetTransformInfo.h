@@ -9,6 +9,7 @@
 #ifndef LLVM_LIB_TARGET_MCS51_MCS51TARGETTRANSFORMINFO_H
 #define LLVM_LIB_TARGET_MCS51_MCS51TARGETTRANSFORMINFO_H
 
+#include "MCS51.h"
 #include "MCS51TargetMachine.h"
 #include "llvm/CodeGen/BasicTTIImpl.h"
 #include "llvm/Support/MathExtras.h"
@@ -36,6 +37,20 @@ public:
     // code on MCS-51. Keep only calls LLVM considers unconditionally
     // profitable; other optimization levels retain LLVM's normal heuristic.
     return MinSize ? 0 : 1;
+  }
+
+  int getInliningLastCallToStaticBonus(const Function *Callee) const override {
+    if (!MinSize || !Callee || !isMCS51IARModule(*Callee->getParent()))
+      return BaseT::getInliningLastCallToStaticBonus(Callee);
+
+    // LLVM's default bonus assumes that deleting the last call to any local
+    // helper makes inlining a code-size win. On MCS-51 a large helper can cost
+    // far more than its three-byte LCALL, so reserve that bonus for small
+    // optimized callees.
+    constexpr unsigned SmallCalleeInstructionLimit = 48;
+    if (Callee->getInstructionCount() > SmallCalleeInstructionLimit)
+      return 0;
+    return BaseT::getInliningLastCallToStaticBonus(Callee);
   }
 
   // The generic cost model charges one unit for an i32 or i64 operation, but
