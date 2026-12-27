@@ -3,6 +3,7 @@
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
+#include "llvm/MC/MCRegisterInfo.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/ADT/Twine.h"
@@ -36,6 +37,12 @@ void MCS51InstPrinter::printOperand(const MCInst *MI, unsigned OpNo,
     MAI.printExpr(OS, *Op.getExpr());
   else
     llvm_unreachable("unsupported MCS-51 operand");
+}
+
+// The direct address of a register in bank 0.
+void MCS51InstPrinter::printRegisterAddress(const MCInst *MI, unsigned OpNo,
+                                            raw_ostream &OS) {
+  OS << MRI.getEncodingValue(MI->getOperand(OpNo).getReg());
 }
 
 void MCS51InstPrinter::printPCRelImm(const MCInst *MI, unsigned OpNo,

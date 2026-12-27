@@ -2789,7 +2789,9 @@ def ORL_A_IM  : MCS51ImagAcc<0x45, "orl",  [A],    [A]>;
 def XRL_A_IM  : MCS51ImagAcc<0x65, "xrl",  [A],    [A]>;
 // Spill transfers that leave A untouched: the register's bank-0 address is the
 // direct operand of MOV direct,@R1 and MOV @R1,direct.
-def MOV_RN_R1_IND : MCS51ImagMove<(outs MCS51GPR8:$dst), (ins), "mov $dst, @r1", 2> {
+// Printed as that address, which the assembler accepts.
+def MCS51GPR8Address : RegisterOperand<MCS51GPR8, "printRegisterAddress">;
+def MOV_RN_R1_IND : MCS51ImagMove<(outs MCS51GPR8Address:$dst), (ins), "mov $dst, @r1", 2> {
   let hasSideEffects = 1;
   let mayLoad = 1;
   let Uses = [R1];
@@ -2797,7 +2799,7 @@ def MOV_RN_R1_IND : MCS51ImagMove<(outs MCS51GPR8:$dst), (ins), "mov $dst, @r1",
   let Inst{7-0} = 0x87;
   let Inst{15-8} = dst;
 }
-def MOV_R1_IND_RN : MCS51ImagMove<(outs), (ins MCS51GPR8:$src), "mov @r1, $src", 2> {
+def MOV_R1_IND_RN : MCS51ImagMove<(outs), (ins MCS51GPR8Address:$src), "mov @r1, $src", 2> {
   let hasSideEffects = 1;
   let mayStore = 1;
   let Uses = [R1];
