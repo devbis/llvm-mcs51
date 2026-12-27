@@ -17,11 +17,15 @@ void __attribute__((interrupt(0), noinline)) handler(void) {
 // interrupt save set. The local frame is released first, then the interrupt
 // save set is popped, and finally the ordinary callee-saved values are restored.
 // CHECK-LABEL: handler:
-// CHECK: lcall __mcs51_save_r6
+// CHECK-NOT: __mcs51_save_
 // CHECK: push 2
+// CHECK: push 7
+// CHECK: push 208
 // CHECK: mov 129, a
 // CHECK: dec 129
 // CHECK: pop 55
 // CHECK: pop 54
-// CHECK: lcall __mcs51_restore_r6
-// CHECK: reti
+// CHECK: pop 208
+// CHECK-NEXT: pop 7
+// CHECK: pop 2
+// CHECK-NEXT: reti

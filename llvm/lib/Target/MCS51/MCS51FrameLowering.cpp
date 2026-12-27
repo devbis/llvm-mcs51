@@ -42,7 +42,8 @@ static MCRegister getCSRGroupReg(int Group, unsigned Index) {
 
 // Number of registers of each group handled by the shared routines (0 if the
 // group is saved inline).
-static void getCSRHelperCounts(const TargetRegisterInfo *TRI,
+static void getCSRHelperCounts(const Function &F,
+                               const TargetRegisterInfo *TRI,
                                ArrayRef<CalleeSavedInfo> CSI,
                                unsigned (&Counts)[NumCSRGroups]) {
   unsigned Members[NumCSRGroups] = {};
@@ -58,6 +59,10 @@ static void getCSRHelperCounts(const TargetRegisterInfo *TRI,
   for (int G = 0; G != NumCSRGroups; ++G) {
     bool Prefix = (Mask[G] & (Mask[G] + 1)) == 0;
     Counts[G] = Prefix && Members[G] >= 3 ? Members[G] : 0;
+    // The routines use A and DPTR, which an interrupt handler has not saved
+    // yet at that point, so handlers save every register inline.
+    if (F.hasFnAttribute("interrupt"))
+      Counts[G] = 0;
   }
 }
 
@@ -134,7 +139,7 @@ bool MCS51FrameLowering::spillCalleeSavedRegisters(
     ArrayRef<CalleeSavedInfo> CSI, const TargetRegisterInfo *TRI) const {
   const TargetInstrInfo &TII = *MBB.getParent()->getSubtarget().getInstrInfo();
   unsigned Counts[NumCSRGroups];
-  getCSRHelperCounts(TRI, CSI, Counts);
+  getCSRHelperCounts(MBB.getParent()->getFunction(), TRI, CSI, Counts);
   for (const CalleeSavedInfo &CS : CSI)
     MBB.addLiveIn(CS.getReg());
 
@@ -169,7 +174,7 @@ bool MCS51FrameLowering::restoreCalleeSavedRegisters(
     MutableArrayRef<CalleeSavedInfo> CSI, const TargetRegisterInfo *TRI) const {
   const TargetInstrInfo &TII = *MBB.getParent()->getSubtarget().getInstrInfo();
   unsigned Counts[NumCSRGroups];
-  getCSRHelperCounts(TRI, CSI, Counts);
+  getCSRHelperCounts(MBB.getParent()->getFunction(), TRI, CSI, Counts);
   SmallVector<CSRSaveAction, 16> Actions =
       getCSRSaveActions(TRI, CSI, Counts);
   for (const CSRSaveAction &Action : llvm::reverse(Actions)) {
