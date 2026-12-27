@@ -212,6 +212,9 @@ void setAVRTargetInfo(Ctx &);
 void setHexagonTargetInfo(Ctx &);
 void setLoongArchTargetInfo(Ctx &);
 void setMCS51TargetInfo(Ctx &);
+// Whether the MCS-51 link uses -mabi=iar. Everything that differs from the
+// default ABI in placement, relaxation and thunks depends on this.
+bool isMCS51IARLink(Ctx &);
 void setMSP430TargetInfo(Ctx &);
 void setMipsTargetInfo(Ctx &);
 void setPPC64TargetInfo(Ctx &);

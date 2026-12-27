@@ -115,8 +115,12 @@ public:
                                          TM.Options.FunctionSections);
       // Offset is the position of CV inside the initializer BaseCV, not an
       // addend: every element refers to the start of the trampoline.
-      if (Bank || AutoBank)
+      if (Bank || AutoBank) {
+        if (F->isDeclaration() && isMCS51IARModule(*F->getParent()) &&
+            TM.getTargetCPU().equals_insensitive("cc2530"))
+          PendingExternalBankCallThunks.insert(F->getName());
         return MCSymbolRefExpr::create(getBankThunkSymbol(*F), OutContext);
+      }
     }
     return AsmPrinter::lowerConstant(CV, BaseCV, Offset);
   }
@@ -184,11 +188,16 @@ public:
         for (const MachineInstr &MI : MBB)
           if (MI.isInlineAsm())
             DirectEntrySafe = false;
+    // ".stack." tells the linker that an explicit-bank callee reads its
+    // arguments below the trampoline frame, so every call must go through it.
+    bool ReadsBelowFrame = isMCS51IARModule(*F.getParent()) &&
+                           (F.isVarArg() || Frame.getNumFixedObjects() != 0);
     SmallString<48> ThunkSectionName;
     raw_svector_ostream(ThunkSectionName)
         << (AutoBank ? (DirectEntrySafe ? ".text.autobankthunks.direct."
                                         : ".text.autobankthunks.")
-                     : ".text.bankthunks.")
+            : ReadsBelowFrame ? ".text.bankthunks.stack."
+                              : ".text.bankthunks.")
         << MF->getFunctionNumber();
     MCSection *ThunkSection =
         OutContext.getELFSection(ThunkSectionName, ELF::SHT_PROGBITS,
@@ -435,10 +444,27 @@ public:
           }
           const Function *Target = MF->getFunction().getParent()->getFunction(
               TargetName);
-          if (Target && !Target->isDeclaration() &&
-              (getMCS51CodeBank(Target->getSection()) ||
-               isAutoBankFunction(*Target, TM.getTargetCPU(),
-                                  TM.Options.FunctionSections))) {
+          bool IsDirectCall = isMCS51LongCallOpcode(MI->getOpcode());
+          unsigned TargetBank =
+              Target ? getMCS51CodeBank(Target->getSection()) : 0;
+          unsigned CallerBank = MF->getFunction().hasSection()
+                                    ? getMCS51CodeBank(
+                                          MF->getFunction().getSection())
+                                    : 0;
+          bool TargetAutoBank =
+              Target && isAutoBankFunction(*Target, TM.getTargetCPU(),
+                                           TM.Options.FunctionSections);
+          // With -mabi=iar the linker decides whether a direct call needs
+          // the trampoline; otherwise the compiler calls it for every defined
+          // banked function.
+          bool IAR = isMCS51IARModule(*MF->getFunction().getParent());
+          bool NeedsThunk =
+              IAR ? Target && ((TargetBank && (!IsDirectCall ||
+                                               TargetBank != CallerBank)) ||
+                               (TargetAutoBank && !IsDirectCall))
+                  : Target && !Target->isDeclaration() &&
+                        (TargetBank || TargetAutoBank);
+          if (NeedsThunk) {
             MCInst Call;
             Call.setOpcode(MCS51::LCALL);
             Call.addOperand(MCOperand::createExpr(MCSymbolRefExpr::create(
@@ -446,7 +472,7 @@ public:
             EmitToStreamer(*OutStreamer, Call);
             return;
           }
-          if (Target && !Target->isDeclaration())
+          if (Target && (IAR || !Target->isDeclaration()))
             break;
           // Runtime support is kept in common flash. External calls to it do
           // not need the fallback bank-call thunk used for unknown user code.
@@ -489,6 +515,10 @@ public:
           bool TargetAutoBank =
               isAutoBankFunction(*Target, TM.getTargetCPU(),
                                  TM.Options.FunctionSections);
+          bool IsDirectCall = isMCS51LongCallOpcode(MI->getOpcode());
+          bool LinkerPicksThunk =
+              IsDirectCall &&
+              isMCS51IARModule(*MF->getFunction().getParent());
           unsigned CallerBank = MF->getFunction().hasSection()
                                     ? getMCS51CodeBank(
                                           MF->getFunction().getSection())
@@ -496,14 +526,13 @@ public:
           // A banked function's 16-bit code address is shared by every bank.
           // Use its common-area trampoline whenever the address escapes as a
           // value. Direct calls within the same bank still target the body.
-          if ((TargetBank &&
-              (!isMCS51LongCallOpcode(MI->getOpcode()) ||
-               TargetBank != CallerBank)) ||
-              TargetAutoBank)
+          if ((TargetBank && (!IsDirectCall || TargetBank != CallerBank)) ||
+              (TargetAutoBank && !LinkerPicksThunk))
             Symbol = getBankThunkSymbol(*Target);
           else if (Target->isDeclaration() &&
                    TM.getTargetCPU().equals_insensitive("cc2530") &&
-                   !Target->getName().starts_with("__mcs51_"))
+                   !Target->getName().starts_with("__mcs51_") &&
+                   !LinkerPicksThunk)
             Symbol = getExternalBankCallThunkSymbol(Target->getName());
         }
         const MCExpr *Expr = MCSymbolRefExpr::create(Symbol, OutContext);
@@ -543,8 +572,32 @@ private:
     return OutContext.getOrCreateSymbol(getMCS51BankThunkName(TargetName));
   }
 
+  void collectExternalFunctionPointers(const Constant *CV) {
+    if (const auto *F = dyn_cast<Function>(CV)) {
+      unsigned Bank = F->hasSection() ? getMCS51CodeBank(F->getSection()) : 0;
+      bool AutoBank = isAutoBankFunction(*F, TM.getTargetCPU(),
+                                         TM.Options.FunctionSections);
+      if (F->isDeclaration() && !F->getName().starts_with("__mcs51_") &&
+          (Bank || AutoBank))
+        PendingExternalBankCallThunks.insert(F->getName());
+      return;
+    }
+    for (const Value *Operand : CV->operand_values())
+      if (const auto *Nested = dyn_cast<Constant>(Operand))
+        collectExternalFunctionPointers(Nested);
+  }
+
   void emitExternalBankCallThunks() {
     SmallVector<StringRef, 4> Targets;
+    if (!isMCS51IARModule(*MF->getFunction().getParent()))
+      collectExternalThunkTargets(Targets);
+    else
+      collectIARExternalThunkTargets(Targets);
+    emitExternalBankCallThunks(Targets);
+  }
+
+  // External functions that this function calls directly.
+  void collectExternalThunkTargets(SmallVectorImpl<StringRef> &Targets) {
     for (const MachineBasicBlock &MBB : *MF)
       for (const MachineInstr &MI : MBB) {
         if (!isMCS51LongCallOpcode(MI.getOpcode()))
@@ -577,6 +630,55 @@ private:
             Targets.push_back(TargetName);
         }
       }
+  }
+
+  // With -mabi=iar, also external functions whose address is taken.
+  void collectIARExternalThunkTargets(SmallVectorImpl<StringRef> &Targets) {
+    for (const GlobalVariable &GV : MF->getFunction().getParent()->globals())
+      if (GV.hasInitializer())
+        collectExternalFunctionPointers(GV.getInitializer());
+    for (const auto &Target : PendingExternalBankCallThunks)
+      if (!ExternalBankCallThunks.contains(Target.getKey()))
+        Targets.push_back(Target.getKey());
+    for (const MachineBasicBlock &MBB : *MF)
+      for (const MachineInstr &MI : MBB) {
+        StringRef TargetName;
+        const Function *Target = nullptr;
+        for (const MachineOperand &MO : MI.operands()) {
+          if (MO.isSymbol() && isMCS51LongCallOpcode(MI.getOpcode())) {
+            TargetName = MO.getSymbolName();
+            if (TargetName.starts_with("__mcs51_bankcall_"))
+              break;
+            Target = MF->getFunction().getParent()->getFunction(TargetName);
+          } else if (MO.isGlobal() &&
+                     (!isMCS51LongCallOpcode(MI.getOpcode()) ||
+                      TargetName.empty())) {
+            const GlobalValue *GV = MO.getGlobal();
+            Target = dyn_cast<Function>(GV);
+            if (Target)
+              TargetName = Target->getName();
+          } else {
+            continue;
+          }
+          if (!TargetName.empty())
+            break;
+        }
+        if (TargetName.empty() || TargetName.starts_with("__mcs51_bankcall_"))
+          continue;
+        if (TargetName.starts_with("__mcs51_"))
+          continue;
+        // Definitions emit their own strong trampoline (when banked) or
+        // can be called directly. Only declarations and unresolved symbols
+        // need a weak caller-side fallback.
+        if (Target && !Target->isDeclaration())
+          continue;
+        if (!ExternalBankCallThunks.contains(TargetName) &&
+            !is_contained(Targets, TargetName))
+          Targets.push_back(TargetName);
+      }
+  }
+
+  void emitExternalBankCallThunks(ArrayRef<StringRef> Targets) {
     if (Targets.empty())
       return;
 
@@ -613,6 +715,7 @@ private:
   }
 
   StringSet<> ExternalBankCallThunks;
+  StringSet<> PendingExternalBankCallThunks;
 
   void emitThunkInstruction(unsigned Opcode,
                             std::initializer_list<MCOperand> Operands) {

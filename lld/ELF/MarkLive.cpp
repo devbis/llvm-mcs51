@@ -30,6 +30,7 @@
 #include "lld/Common/Strings.h"
 #include "llvm/ADT/DenseMapInfoVariant.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/Twine.h"
 #include "llvm/Support/Parallel.h"
 #include "llvm/Support/TimeProfiler.h"
 #include <variant>
@@ -530,6 +531,41 @@ static void processSectionEdges(
           word->fetch_or(liveBit, std::memory_order_relaxed);
         }
         fn(relSec, offset);
+        // A direct call to an automatically banked function may need its
+        // common-area bank-call trampoline after the linker assigns banks.
+        // Keep that candidate alive through section assignment; the MCS-51
+        // linker later drops it when the caller and callee land in one bank.
+        if (ctx.arg.emachine == EM_8051 && isMCS51IARLink(ctx) &&
+            (sym.isFunc() || sym.isSection()) &&
+            !sym.getName().starts_with("__mcs51_bankcall_")) {
+          auto *target = dyn_cast<Defined>(&sym);
+          InputFile *file = target ? target->file : nullptr;
+          if (file && file->kind() == InputFile::ObjKind) {
+            // Local functions are referenced through their section symbol.
+            auto addThunk = [&](StringRef funcName) {
+              std::string thunkName =
+                  (Twine("__mcs51_bankcall_") + funcName).str();
+              for (Symbol *candidate : file->getSymbols())
+                if (candidate->getName() == thunkName)
+                  if (auto *thunk = dyn_cast<Defined>(candidate))
+                    if (auto *thunkSec =
+                            dyn_cast_or_null<InputSectionBase>(thunk->section))
+                      fn(thunkSec, 0);
+            };
+            if (sym.isFunc()) {
+              addThunk(sym.getName());
+            } else if (target->section && sym.isSection() &&
+                       (target->section->flags & SHF_EXECINSTR)) {
+              for (Symbol *candidate : file->getSymbols()) {
+                auto *def = dyn_cast<Defined>(candidate);
+                if (def && def->isFunc() && def->section == target->section &&
+                    def->value == target->value && !def->getName().empty() &&
+                    !def->getName().starts_with(".L"))
+                  addThunk(def->getName());
+              }
+            }
+          }
+        }
       }
       return;
     }

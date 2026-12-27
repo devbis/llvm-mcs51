@@ -22,6 +22,7 @@
 #include "Writer.h"
 #include "lld/Common/CommonLinkerContext.h"
 #include "lld/Common/Strings.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringRef.h"
@@ -896,10 +897,280 @@ static OutputSection *findByName(ArrayRef<SectionCommand *> vec,
   return nullptr;
 }
 
+static uint64_t getMCS51BankCapacity(const LinkerScript &script,
+                                     const OutputSection *bank) {
+  MemoryRegion *region = bank->memRegion;
+  if (!region && !bank->memoryRegionName.empty())
+    region = script.memoryRegions.lookup(bank->memoryRegionName);
+  return region ? region->getLength() : 0x8000;
+}
+
+struct MCS51AutoBankGroup {
+  SmallVector<unsigned, 2> members;
+  uint64_t size = 0;
+};
+
+static SmallVector<MCS51AutoBankGroup, 0>
+groupMCS51AutoBankSections(ArrayRef<InputSectionBase *> sections) {
+  DenseMap<InputSectionBase *, unsigned> sectionIndices;
+  SmallVector<unsigned, 0> parent;
+  for (unsigned i = 0; i != sections.size(); ++i) {
+    sectionIndices[sections[i]] = i;
+    parent.push_back(i);
+  }
+  auto findRoot = [&](unsigned index) {
+    while (parent[index] != index) {
+      parent[index] = parent[parent[index]];
+      index = parent[index];
+    }
+    return index;
+  };
+  auto join = [&](unsigned lhs, unsigned rhs) {
+    lhs = findRoot(lhs);
+    rhs = findRoot(rhs);
+    if (lhs != rhs)
+      parent[rhs] = lhs;
+  };
+  auto joinPCRelativeTarget = [&](InputSection &source,
+                                  const auto &relocation) {
+    uint32_t type = relocation.getType(false);
+    auto sourceIt = sectionIndices.find(&source);
+    if (sourceIt == sectionIndices.end())
+      return;
+    Symbol &targetSymbol = source.file->getRelocTargetSym(relocation);
+    // Module-local code (IAR shared subroutines and tables, referenced through
+    // section symbols) has no bank-call thunk, so it must share a bank with
+    // every section that reaches it.
+    if (type != R_8051_PCREL8 && targetSymbol.isFunc())
+      return;
+    if (type != R_8051_PCREL8 && type != R_8051_16_BE &&
+        type != R_8051_11 && type != R_8051_DPTR16)
+      return;
+    auto *targetDefinition = dyn_cast<Defined>(&targetSymbol);
+    auto *targetSection = targetDefinition
+                              ? dyn_cast_or_null<InputSectionBase>(
+                                    targetDefinition->section)
+                              : nullptr;
+    // Compiler-emitted functions have bank-call thunks even when the assembler
+    // references them through their section symbol.
+    if (type != R_8051_PCREL8 && targetSection &&
+        targetSection->name.starts_with(".text."))
+      return;
+    auto targetIt = sectionIndices.find(targetSection);
+    if (targetIt != sectionIndices.end())
+      join(sourceIt->second, targetIt->second);
+  };
+  for (InputSectionBase *base : sections) {
+    auto *source = dyn_cast<InputSection>(base);
+    if (!source)
+      continue;
+    const RelsOrRelas<ELF32LE> relocs = source->relsOrRelas<ELF32LE>();
+    for (const ELF32LE::Rel &relocation : relocs.rels)
+      joinPCRelativeTarget(*source, relocation);
+    for (const ELF32LE::Rela &relocation : relocs.relas)
+      joinPCRelativeTarget(*source, relocation);
+    for (const ELF32LE::Crel &relocation : relocs.crels)
+      joinPCRelativeTarget(*source, relocation);
+  }
+
+  SmallVector<MCS51AutoBankGroup, 0> groups;
+  DenseMap<unsigned, unsigned> groupIndices;
+  for (unsigned i = 0; i != sections.size(); ++i) {
+    unsigned root = findRoot(i);
+    auto groupIt = groupIndices.find(root);
+    unsigned groupIndex;
+    if (groupIt == groupIndices.end()) {
+      groupIndex = groups.size();
+      groupIndices[root] = groupIndex;
+      groups.emplace_back();
+    } else {
+      groupIndex = groupIt->second;
+    }
+    MCS51AutoBankGroup &group = groups[groupIndex];
+    group.members.push_back(i);
+    group.size = alignToPowerOf2(group.size, sections[i]->addralign) +
+                 sections[i]->getSize();
+  }
+  for (MCS51AutoBankGroup &group : groups)
+    llvm::sort(group.members, [&](unsigned lhs, unsigned rhs) {
+      if (sections[lhs]->name != sections[rhs]->name)
+        return sections[lhs]->name < sections[rhs]->name;
+      return sections[lhs]->file->getName() < sections[rhs]->file->getName();
+    });
+  llvm::sort(groups, [&](const MCS51AutoBankGroup &lhs,
+                         const MCS51AutoBankGroup &rhs) {
+    if (lhs.size != rhs.size)
+      return lhs.size > rhs.size;
+    InputSectionBase *lhsFirst = sections[lhs.members.front()];
+    InputSectionBase *rhsFirst = sections[rhs.members.front()];
+    if (lhsFirst->name != rhsFirst->name)
+      return lhsFirst->name < rhsFirst->name;
+    return lhsFirst->file->getName() < rhsFirst->file->getName();
+  });
+  return groups;
+}
+
+static void pruneMCS51AutoBankThunks(Ctx &ctx,
+                                    ArrayRef<SectionCommand *> commands) {
+  if (!ctx.arg.gcSections)
+    return;
+
+  constexpr StringLiteral BankCallPrefix("__mcs51_bankcall_");
+  auto findDefined = [&](InputFile *file, StringRef name) -> Defined * {
+    if (file && file->kind() == InputFile::ObjKind)
+      for (Symbol *symbol : file->getSymbols())
+        if (symbol->getName() == name)
+          if (auto *defined = dyn_cast<Defined>(symbol))
+            return defined;
+    if (Symbol *symbol = ctx.symtab->find(name))
+      return dyn_cast<Defined>(symbol);
+    return nullptr;
+  };
+  auto getBankForSection = [](const OutputSection *output) {
+    if (!output || !output->name.starts_with(".bank"))
+      return 0U;
+    unsigned bank = 0;
+    StringRef bankName = output->name.drop_front(5);
+    if (bankName.getAsInteger(10, bank) || bank < 1 || bank > 7)
+      return 0U;
+    return bank;
+  };
+  auto getBank = [&](const Symbol *symbol) {
+    auto *defined = dyn_cast_or_null<Defined>(symbol);
+    auto *section = defined
+                        ? dyn_cast_or_null<InputSection>(defined->section)
+                        : nullptr;
+    return getBankForSection(section ? section->getOutputSection() : nullptr);
+  };
+  auto isDirectTransfer = [](const InputSection &source, uint32_t type,
+                             uint64_t offset) {
+    if (!(source.flags & SHF_EXECINSTR) || !offset ||
+        offset > source.content().size())
+      return false;
+    uint8_t opcode = source.content()[offset - 1];
+    if (type == R_8051_16_BE)
+      return opcode == 0x12 || opcode == 0x02; // LCALL or LJMP
+    return type == R_8051_11 && (opcode & 0x1f) == 0x01;
+  };
+  DenseSet<InputSectionBase *> neededThunks;
+  auto processRelocation = [&](InputSection &source,
+                               const auto &relocation) {
+    if (source.name.starts_with(".text.autobankthunks.") ||
+        source.name.starts_with(".text.bankthunks."))
+      return;
+    unsigned callerBank = getBankForSection(source.getOutputSection());
+    Symbol &symbol = source.file->getRelocTargetSym(relocation);
+    auto *defined = dyn_cast<Defined>(&symbol);
+    if (!defined)
+      return;
+    if (auto *targetSection =
+            dyn_cast_or_null<InputSectionBase>(defined->section))
+      if (targetSection->name.starts_with(".text.autobankthunks.")) {
+        neededThunks.insert(targetSection);
+        return;
+      }
+    uint32_t type = relocation.getType(ctx.arg.isMips64EL);
+    bool direct = isDirectTransfer(source, type, relocation.r_offset);
+    Defined *function = defined;
+    bool isThunk = symbol.getName().starts_with(BankCallPrefix);
+    if (isThunk)
+      function = findDefined(
+          defined->file, symbol.getName().drop_front(BankCallPrefix.size()));
+    unsigned targetBank = getBank(function);
+    // Only a ".direct." thunk may be skipped. Any other one is the sole entry
+    // to its function, even from common flash or from the same bank.
+    InputSectionBase *thunkOfTarget = nullptr;
+    if (isThunk)
+      thunkOfTarget = dyn_cast_or_null<InputSectionBase>(defined->section);
+    else if (symbol.isFunc())
+      if (Defined *thunk = findDefined(
+              defined->file, (Twine(BankCallPrefix) + symbol.getName()).str()))
+        thunkOfTarget = dyn_cast_or_null<InputSectionBase>(thunk->section);
+    bool mandatory =
+        thunkOfTarget &&
+        thunkOfTarget->name.starts_with(".text.autobankthunks.") &&
+        !thunkOfTarget->name.starts_with(".text.autobankthunks.direct.");
+    bool needsThunk = !function || !direct || mandatory ||
+                      (targetBank && targetBank != callerBank);
+    if (!needsThunk)
+      return;
+    if (isThunk) {
+      if (auto *thunkSection =
+              dyn_cast_or_null<InputSectionBase>(defined->section))
+        neededThunks.insert(thunkSection);
+    } else {
+      // Local functions are referenced through their STT_SECTION symbol.
+      Defined *functionSym = nullptr;
+      if (symbol.isFunc()) {
+        functionSym = defined;
+      } else if (symbol.isSection()) {
+        auto *targetInput =
+            dyn_cast_or_null<InputSection>(defined->section);
+        if (targetInput && (targetInput->flags & SHF_EXECINSTR) &&
+            defined->file)
+          for (Symbol *candidate : defined->file->getSymbols()) {
+            auto *def = dyn_cast<Defined>(candidate);
+            if (def && def->isFunc() && def->section == targetInput &&
+                def->value == defined->value && !def->getName().empty() &&
+                !def->getName().starts_with(".L") &&
+                findDefined(def->file,
+                            (Twine(BankCallPrefix) + def->getName()).str())) {
+              functionSym = def;
+              break;
+            }
+          }
+      }
+      if (functionSym) {
+        std::string thunkName =
+            (Twine(BankCallPrefix) + functionSym->getName()).str();
+        if (Defined *thunk = findDefined(functionSym->file, thunkName))
+          if (auto *thunkSection =
+                  dyn_cast_or_null<InputSectionBase>(thunk->section))
+            neededThunks.insert(thunkSection);
+      }
+    }
+  };
+  for (InputSectionBase *base : ctx.inputSections) {
+    auto *source = dyn_cast<InputSection>(base);
+    if (!source || !source->isLive() ||
+        source->file->kind() != InputFile::ObjKind)
+      continue;
+    const RelsOrRelas<ELF32LE> relocs = source->relsOrRelas<ELF32LE>();
+    for (const ELF32LE::Rel &relocation : relocs.rels)
+      processRelocation(*source, relocation);
+    for (const ELF32LE::Rela &relocation : relocs.relas)
+      processRelocation(*source, relocation);
+    for (const ELF32LE::Crel &relocation : relocs.crels)
+      processRelocation(*source, relocation);
+  }
+
+  SmallVector<InputSectionBase *, 0> discardThunks;
+  for (InputSectionBase *section : ctx.inputSections)
+    if (section->isLive() &&
+        section->name.starts_with(".text.autobankthunks.") &&
+        !neededThunks.contains(section))
+      discardThunks.push_back(section);
+  for (InputSectionBase *section : discardThunks) {
+    section->markDead();
+    auto *input = dyn_cast<InputSection>(section);
+    if (!input)
+      continue;
+    for (SectionCommand *cmd : commands) {
+      auto *osd = dyn_cast<OutputDesc>(cmd);
+      if (!osd)
+        continue;
+      for (SectionCommand *subCmd : osd->osec.commands)
+        if (auto *isd = dyn_cast<InputSectionDescription>(subCmd))
+          llvm::erase(isd->sections, input);
+    }
+  }
+}
+
 void LinkerScript::distributeMCS51AutoBankSections() {
   if (ctx.arg.emachine != EM_8051)
     return;
 
+  const bool IAR = isMCS51IARLink(ctx);
   std::array<OutputSection *, 7> banks{};
   bool haveAllBanks = true;
   for (unsigned bank = 0; bank != banks.size(); ++bank) {
@@ -922,6 +1193,8 @@ void LinkerScript::distributeMCS51AutoBankSections() {
       if (!isd)
         continue;
       for (InputSectionBase *section : isd->sectionBases) {
+        if (IAR && !section->isLive())
+          continue;
         bool ExplicitAutoBank = section->name.starts_with(".mcs51.autobank.");
         bool AutoText = haveAllBanks && section->name.starts_with(".text.") &&
                         section->name != ".text.main" &&
@@ -944,8 +1217,29 @@ void LinkerScript::distributeMCS51AutoBankSections() {
   if (candidates.empty())
     return;
 
+  // With -mabi=iar, sections that reach each other without a trampoline are
+  // placed as one group; otherwise every section is placed on its own.
+  SmallVector<MCS51AutoBankGroup, 0> groups;
+  if (IAR) {
+    SmallVector<InputSectionBase *, 0> candidateSections;
+    for (const Candidate &candidate : candidates)
+      candidateSections.push_back(candidate.section);
+    groups = groupMCS51AutoBankSections(candidateSections);
+  } else {
+    for (unsigned i = 0; i != candidates.size(); ++i)
+      groups.push_back({{i}, candidates[i].section->getSize()});
+    llvm::sort(groups, [&](const MCS51AutoBankGroup &lhs,
+                           const MCS51AutoBankGroup &rhs) {
+      if (lhs.size != rhs.size)
+        return lhs.size > rhs.size;
+      return candidates[lhs.members.front()].section->name <
+             candidates[rhs.members.front()].section->name;
+    });
+  }
+
   std::array<InputSectionDescription *, 7> bankDescriptions{};
   std::array<uint64_t, 7> bankSizes{};
+  std::array<uint64_t, 7> bankCapacities{};
   for (unsigned bank = 0; bank != banks.size(); ++bank) {
     std::string name = (Twine(".bank") + Twine(bank + 1)).str();
     if (!banks[bank]) {
@@ -953,11 +1247,15 @@ void LinkerScript::distributeMCS51AutoBankSections() {
                << "'";
       return;
     }
+    // Every bank is a 32 KiB window.
+    bankCapacities[bank] =
+        IAR ? getMCS51BankCapacity(*this, banks[bank]) : 0x8000;
     for (SectionCommand *subCmd : banks[bank]->commands) {
       if (auto *isd = dyn_cast<InputSectionDescription>(subCmd)) {
         bankDescriptions[bank] = isd;
         for (InputSectionBase *section : isd->sectionBases)
-          bankSizes[bank] += section->getSize();
+          if (!IAR || section->isLive())
+            bankSizes[bank] += section->getSize();
       }
     }
     if (!bankDescriptions[bank]) {
@@ -966,31 +1264,193 @@ void LinkerScript::distributeMCS51AutoBankSections() {
     }
   }
 
-  llvm::sort(candidates, [](const Candidate &lhs, const Candidate &rhs) {
-    if (lhs.section->getSize() != rhs.section->getSize())
-      return lhs.section->getSize() > rhs.section->getSize();
-    return lhs.section->name < rhs.section->name;
-  });
-
-  for (const Candidate &candidate : candidates) {
+  for (const MCS51AutoBankGroup &group : groups) {
     // Fill the banks in order, so the image uses as few as possible: the
-    // first bank with room takes the section (largest sections first).
-    // Every bank is a 32 KiB window.
-    constexpr uint64_t bankCapacity = 0x8000;
+    // first bank with room takes the group (largest groups first). A bank's
+    // MEMORY region can reduce its capacity for device-specific reservations.
     unsigned bank = 0;
     while (bank + 1 != bankSizes.size() &&
-           bankSizes[bank] + candidate.section->getSize() > bankCapacity)
+           bankSizes[bank] + group.size > bankCapacities[bank])
       ++bank;
-    bankDescriptions[bank]->sectionBases.push_back(candidate.section);
-    candidate.section->parent = banks[bank];
-    bankSizes[bank] += candidate.section->getSize();
-    llvm::erase(candidate.source->sectionBases, candidate.section);
+    for (unsigned candidateIndex : group.members) {
+      const Candidate &candidate = candidates[candidateIndex];
+      bankDescriptions[bank]->sectionBases.push_back(candidate.section);
+      candidate.section->parent = banks[bank];
+      llvm::erase(candidate.source->sectionBases, candidate.section);
+    }
+    bankSizes[bank] += group.size;
   }
 
   llvm::erase_if(sectionCommands, [](SectionCommand *cmd) {
     auto *osd = dyn_cast<OutputDesc>(cmd);
     return osd && osd->osec.name.starts_with(".mcs51.autobank.");
   });
+}
+
+void LinkerScript::fillMCS51CommonSpace() {
+  if (ctx.arg.emachine != EM_8051 || !isMCS51IARLink(ctx))
+    return;
+
+  OutputSection *commonText = findByName(sectionCommands, ".text");
+  if (!commonText)
+    return;
+
+  SmallVector<InputSectionDescription *, 2> commonDescriptions;
+  for (SectionCommand *cmd : commonText->commands)
+    if (auto *isd = dyn_cast<InputSectionDescription>(cmd))
+      commonDescriptions.push_back(isd);
+  if (commonDescriptions.empty())
+    return;
+
+  // CC2530 reserves the low 0x100 bytes for reset and interrupt vectors. The
+  // output-section address may not be evaluated until final layout.
+  uint64_t commonEnd = commonText->addr ? commonText->addr : 0x100;
+  for (InputSectionDescription *isd : commonDescriptions)
+    for (InputSection *section : isd->sections) {
+      if (!section->isLive())
+        continue;
+      commonEnd = alignToPowerOf2(commonEnd, section->addralign);
+      commonEnd += section->getSize();
+    }
+
+  struct Candidate {
+    InputSection *section;
+  };
+  SmallVector<Candidate, 0> candidates;
+
+  std::array<OutputSection *, 7> banks{};
+  std::array<SmallVector<InputSectionDescription *, 2>, 7> bankDescriptions;
+  std::array<uint64_t, 7> bankSizes{};
+  std::array<uint64_t, 7> bankCapacities{};
+  for (unsigned bank = 0; bank != banks.size(); ++bank) {
+    std::string name = (Twine(".bank") + Twine(bank + 1)).str();
+    banks[bank] = findByName(sectionCommands, name);
+    if (!banks[bank])
+      return;
+    bankCapacities[bank] = getMCS51BankCapacity(*this, banks[bank]);
+    for (SectionCommand *cmd : banks[bank]->commands)
+      if (auto *isd = dyn_cast<InputSectionDescription>(cmd)) {
+        bankDescriptions[bank].push_back(isd);
+        for (auto it = isd->sections.begin(); it != isd->sections.end();) {
+          InputSection *section = *it;
+          StringRef name = section->name;
+          bool AutoBank = name.starts_with(".mcs51.autobank.");
+          bool AutoText = name.starts_with(".text.") &&
+                          name != ".text.main" &&
+                          !name.starts_with(".text.main.") &&
+                          !name.starts_with(".text.startup") &&
+                          !name.starts_with(".text.__mcs51_") &&
+                          !name.starts_with(".text.bankthunks.") &&
+                          !name.starts_with(".text.autobankthunks.");
+          if ((AutoBank || AutoText) && section->isLive()) {
+            candidates.push_back({section});
+            it = isd->sections.erase(it);
+          } else {
+            if (section->isLive())
+              bankSizes[bank] += section->getSize();
+            ++it;
+          }
+        }
+      }
+    if (bankDescriptions[bank].empty()) {
+      auto *isd = make<InputSectionDescription>(StringRef{});
+      banks[bank]->commands.push_back(isd);
+      bankDescriptions[bank].push_back(isd);
+    }
+
+  }
+  SmallVector<InputSectionBase *, 0> candidateSections;
+  for (const Candidate &candidate : candidates)
+    candidateSections.push_back(candidate.section);
+  SmallVector<MCS51AutoBankGroup, 0> groups =
+      groupMCS51AutoBankSections(candidateSections);
+
+  uint64_t commonLimit = 0x8000;
+  if (commonText->memRegion)
+    commonLimit = commonText->memRegion->getOrigin() +
+                  commonText->memRegion->getLength();
+  uint64_t loadReserve = 0;
+  for (StringRef name : {".mcs51_pdata", ".data", ".mcs51_data1",
+                         ".mcs51_data2", ".mcs51_bit"}) {
+    OutputSection *section = findByName(sectionCommands, name);
+    if (!section)
+      continue;
+    uint64_t size = 0;
+    for (SectionCommand *cmd : section->commands)
+      if (auto *isd = dyn_cast<InputSectionDescription>(cmd))
+        for (InputSection *input : isd->sections) {
+          if (!input->isLive())
+            continue;
+          size = alignToPowerOf2(size, input->addralign) + input->getSize();
+        }
+    loadReserve = alignToPowerOf2(loadReserve, section->addralign) + size;
+  }
+  if (loadReserve >= commonLimit)
+    return;
+  commonLimit -= loadReserve;
+  InputSectionDescription *commonDestination = commonDescriptions.back();
+  auto endAfterGroup = [&](uint64_t start,
+                           const MCS51AutoBankGroup &group) {
+    for (unsigned index : group.members) {
+      InputSection *section = cast<InputSection>(candidateSections[index]);
+      start = alignToPowerOf2(start, section->addralign) + section->getSize();
+    }
+    return start;
+  };
+  auto addGroupToBank = [&](unsigned bank,
+                            const MCS51AutoBankGroup &group) {
+    for (unsigned index : group.members) {
+      InputSection *section = cast<InputSection>(candidateSections[index]);
+      bankDescriptions[bank].back()->sections.push_back(section);
+      banks[bank]->commitSection(section);
+    }
+    bankSizes[bank] = endAfterGroup(bankSizes[bank], group);
+  };
+  for (const MCS51AutoBankGroup &group : groups) {
+    bool IsAutoTextGroup = llvm::all_of(group.members, [&](unsigned index) {
+      return candidateSections[index]->name.starts_with(".text.");
+    });
+    uint64_t commonCandidateEnd = endAfterGroup(commonEnd, group);
+    // Ordinary compiler-generated functions use free common flash first so
+    // small images avoid bank-call trampolines. Explicit .mcs51.autobank.*
+    // sections keep their bank-preferred placement and spill to common flash
+    // only when all banks are full.
+    if (IsAutoTextGroup && commonCandidateEnd <= commonLimit) {
+      for (unsigned index : group.members) {
+        InputSection *section = cast<InputSection>(candidateSections[index]);
+        commonDestination->sections.push_back(section);
+        commonText->commitSection(section);
+      }
+      commonEnd = commonCandidateEnd;
+      continue;
+    }
+
+    unsigned bank = 0;
+    while (bank != banks.size() &&
+           endAfterGroup(bankSizes[bank], group) > bankCapacities[bank])
+      ++bank;
+    if (bank != banks.size()) {
+      addGroupToBank(bank, group);
+      continue;
+    }
+
+    if (commonCandidateEnd <= commonLimit) {
+      for (unsigned index : group.members) {
+        InputSection *section = cast<InputSection>(candidateSections[index]);
+        commonDestination->sections.push_back(section);
+        commonText->commitSection(section);
+      }
+      commonEnd = commonCandidateEnd;
+      continue;
+    }
+
+    // Preserve the usual bank overflow diagnostic if neither flash area can
+    // hold this group.
+    addGroupToBank(banks.size() - 1, group);
+  }
+  // The second placement pass can change a function's bank after ICF. Prune
+  // common-area thunks only now, using the final caller and callee banks.
+  pruneMCS51AutoBankThunks(ctx, sectionCommands);
 }
 
 static OutputDesc *createSection(Ctx &ctx, InputSectionBase *isec,

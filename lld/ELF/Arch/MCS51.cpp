@@ -140,6 +140,81 @@ getSameBankTargetOfBankThunk(Ctx &ctx, const Symbol &sym, unsigned callerBank) {
   return std::nullopt;
 }
 
+static Defined *findMCS51DefinedSymbol(Ctx &ctx, InputFile *file,
+                                       StringRef name) {
+  if (file && file->kind() == InputFile::ObjKind)
+    for (Symbol *symbol : file->getSymbols())
+      if (symbol->getName() == name)
+        if (auto *defined = dyn_cast<Defined>(symbol))
+          return defined;
+  if (Symbol *symbol = ctx.symtab->find(name))
+    return dyn_cast<Defined>(symbol);
+  return nullptr;
+}
+
+static Defined *findMCS51BankCallTarget(Ctx &ctx, const Defined &thunk) {
+  constexpr StringLiteral Prefix("__mcs51_bankcall_");
+  if (!thunk.getName().starts_with(Prefix))
+    return nullptr;
+  return findMCS51DefinedSymbol(
+      ctx, thunk.file, thunk.getName().drop_front(Prefix.size()));
+}
+
+static Defined *findMCS51BankCallThunk(Ctx &ctx, const Defined &function) {
+  std::string name = (Twine("__mcs51_bankcall_") + function.getName()).str();
+  return findMCS51DefinedSymbol(ctx, function.file, name);
+}
+
+// Such a trampoline is the only valid way to enter its function, from any bank
+// and from common flash alike: the function reads its stack arguments below the
+// trampoline frame, or (IAR) returns through ?BRET.
+static bool isMCS51MandatoryBankThunk(const InputSectionBase *sec) {
+  if (!sec)
+    return false;
+  StringRef name = sec->name;
+  if (name.starts_with(".text.bankthunks.stack."))
+    return true;
+  return name.starts_with(".text.autobankthunks.") &&
+         !name.starts_with(".text.autobankthunks.direct.") &&
+         !name.starts_with(".text.autobankthunks.external.");
+}
+
+static Defined *findMCS51MandatoryBankThunk(Ctx &ctx, const Defined &function) {
+  Defined *thunk = findMCS51BankCallThunk(ctx, function);
+  // A local function cannot own a trampoline defined by another file.
+  if (!thunk || (function.isLocal() && thunk->file != function.file) ||
+      !isMCS51MandatoryBankThunk(
+          dyn_cast_or_null<InputSectionBase>(thunk->section)))
+    return nullptr;
+  return thunk;
+}
+
+static bool getMCS51SectionTargetOffset(const Relocation &R, InputSection *Sec,
+                                        uint64_t &TargetOffset) {
+  if (!R.sym || !R.sym->isSection())
+    return false;
+  auto *Target = dyn_cast<Defined>(R.sym);
+  auto *TargetInput =
+      Target ? dyn_cast_or_null<InputSection>(Target->section) : nullptr;
+  if (TargetInput != Sec || Target->value > Sec->size)
+    return false;
+  int64_t Base = Target->value;
+  if (R.addend < -Base || R.addend > static_cast<int64_t>(Sec->size) - Base)
+    return false;
+  TargetOffset = Base + R.addend;
+  return true;
+}
+
+static uint32_t getMCS51RemovedBefore(ArrayRef<Relocation> Relocs,
+                                      const uint32_t *RelocDeltas,
+                                      uint64_t TargetOffset) {
+  auto It = llvm::lower_bound(
+      Relocs, TargetOffset,
+      [](const Relocation &R, uint64_t Offset) { return R.offset < Offset; });
+  size_t Index = std::distance(Relocs.begin(), It);
+  return Index ? RelocDeltas[Index - 1] : 0;
+}
+
 class MCS51 final : public TargetInfo {
 public:
   MCS51(Ctx &ctx) : TargetInfo(ctx) { defaultImageBase = 0; }
@@ -486,6 +561,7 @@ void MCS51::relocateAlloc(InputSection &sec, uint8_t *buf) const {
                   "script and copy the CODE load image to XDATA before main";
   }
   uint64_t secAddr = sec.getOutputSection()->addr + sec.outSecOff;
+  const bool IAR = isMCS51IARLink(ctx);
   for (const Relocation &rel : sec.relocs()) {
     uint8_t *loc = buf + rel.offset;
     uint64_t place = secAddr + rel.offset;
@@ -553,6 +629,59 @@ void MCS51::relocateAlloc(InputSection &sec, uint8_t *buf) const {
       relocate(loc, rel, val);
       continue;
     }
+    if (IAR && rel.sym &&
+        rel.sym->getName().starts_with("__mcs51_bankcall_")) {
+      if (auto *thunk = dyn_cast<Defined>(rel.sym)) {
+        if (Defined *function = findMCS51BankCallTarget(ctx, *thunk)) {
+          auto *functionInput =
+              dyn_cast_or_null<InputSection>(function->section);
+          unsigned functionBank = functionInput
+                                      ? getMCS51CodeBank(
+                                            functionInput->getOutputSection())
+                                      : 0;
+          unsigned callerBank = getMCS51CodeBank(sec.getOutputSection());
+          bool isDirectTransfer =
+              rel.type == R_8051_16_BE && (sec.flags & SHF_EXECINSTR) &&
+              rel.offset > 0 &&
+              (sec.content()[rel.offset - 1] == 0x12 ||
+               sec.content()[rel.offset - 1] == 0x02);
+          // A function in common flash, or a function called from its own
+          // bank, does not need the bank-switching trampoline. The latter
+          // holds only for a ".direct." trampoline: other callees address
+          // their stack arguments below the trampoline frame.
+          auto *thunkSec = dyn_cast_or_null<InputSectionBase>(thunk->section);
+          bool isDirectEntrySafe =
+              thunkSec &&
+              thunkSec->name.starts_with(".text.autobankthunks.direct.");
+          if (!isMCS51MandatoryBankThunk(thunkSec) &&
+              (!functionBank || (isDirectTransfer && isDirectEntrySafe &&
+                                 functionBank == callerBank)))
+            val = function->getVA(ctx, rel.addend);
+        }
+      }
+    }
+    // Local functions are referenced through their STT_SECTION symbol; resolve
+    // the function symbol whose section it names so the bank checks apply.
+    Defined *funcTarget = nullptr;
+    if (rel.sym && rel.sym->isFunc())
+      funcTarget = target;
+    else if (IAR && rel.sym && rel.sym->isSection() && target) {
+      auto *targetInput = dyn_cast_or_null<InputSection>(target->section);
+      if (targetInput && (targetInput->flags & SHF_EXECINSTR) &&
+          rel.addend == 0) {
+        for (Symbol *candidate : targetInput->file->getSymbols()) {
+          auto *def = dyn_cast<Defined>(candidate);
+          if (def && def->isFunc() && def->section == targetInput &&
+              def->value == target->value && !def->getName().empty() &&
+              !def->getName().starts_with(".L") &&
+              findMCS51BankCallThunk(ctx, *def)) {
+            funcTarget = def;
+            break;
+          }
+        }
+      }
+    }
+    if (funcTarget) {
       unsigned callerBank = getMCS51CodeBank(sec.getOutputSection());
       if (rel.type == R_8051_11 && targetBank != callerBank)
         Err(ctx) << "MCS-51 AJMP/ACALL cannot cross from bank " << callerBank
@@ -562,16 +691,30 @@ void MCS51::relocateAlloc(InputSection &sec, uint8_t *buf) const {
                         (sec.flags & SHF_EXECINSTR) && rel.offset > 0 &&
                         sec.content()[rel.offset - 1] == 0x12;
       bool isFunctionAddress =
-          (rel.type == R_8051_16 || rel.type == R_8051_DPTR16) && !isLongCall;
+          (rel.type == R_8051_16 || rel.type == R_8051_DPTR16 ||
+           (IAR && (rel.type == R_8051_LO8 || rel.type == R_8051_HI8))) &&
+          !isLongCall;
+      // A branch within the function itself (a loop back to its entry) stays
+      // inside the frame that is already set up.
+      bool isOwnBranch =
+          isLongJump && funcTarget->section == static_cast<InputSectionBase *>(&sec);
+      bool requiresThunk =
+          IAR && !isOwnBranch && (isDirectCodeTransfer || isFunctionAddress) &&
+          findMCS51MandatoryBankThunk(ctx, *funcTarget);
       bool needsThunk =
-          targetBank && (targetBank != callerBank || isFunctionAddress);
+          IAR ? requiresThunk ||
+                    (targetBank &&
+                     ((isDirectCodeTransfer && targetBank != callerBank) ||
+                      isFunctionAddress))
+              : targetBank && (targetBank != callerBank || isFunctionAddress);
       if (needsThunk && !isBankThunk && !isAutoBankThunk) {
         // Some declarations in another translation unit do not carry a
         // section attribute. Resolve those calls and function pointers here,
         // after bank placement has made the target bank known.
-        std::string thunkName =
-            (Twine("__mcs51_bankcall_") + rel.sym->getName()).str();
-        auto *thunk = dyn_cast_or_null<Defined>(ctx.symtab->find(thunkName));
+        auto *thunk =
+            IAR ? findMCS51BankCallThunk(ctx, *funcTarget)
+                : dyn_cast_or_null<Defined>(ctx.symtab->find(
+                      (Twine("__mcs51_bankcall_") + rel.sym->getName()).str()));
         if (thunk)
           val = thunk->getVA(ctx, rel.addend);
         else
@@ -597,6 +740,12 @@ void MCS51::relocateAlloc(InputSection &sec, uint8_t *buf) const {
     }
     relocate(loc, rel, val);
   }
+}
+
+bool elf::isMCS51IARLink(Ctx &ctx) {
+  // cc2530_iar_xstack.o defines the XSTACK pointer and every object that uses
+  // XSTACK refers to it.
+  return ctx.symtab->find("?XSP") != nullptr;
 }
 
 void elf::setMCS51TargetInfo(Ctx &ctx) { ctx.target.reset(new MCS51(ctx)); }
