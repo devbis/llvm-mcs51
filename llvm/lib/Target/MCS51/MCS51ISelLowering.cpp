@@ -462,6 +462,12 @@ MCS51TargetLowering::MCS51TargetLowering(const TargetMachine &TM,
   addRegisterClass(MVT::i16, &MCS51::MCS51GPR16RegClass);
   setOperationAction(ISD::UDIV, MVT::i8, Legal);
   setOperationAction(ISD::UREM, MVT::i8, Legal);
+  setOperationAction(ISD::CTPOP, MVT::i8, Expand);
+  setOperationAction(ISD::CTPOP, MVT::i16, Expand);
+  setOperationAction(ISD::CTTZ, MVT::i8, Expand);
+  setOperationAction(ISD::CTTZ, MVT::i16, Expand);
+  setOperationAction(ISD::CTLZ, MVT::i8, Expand);
+  setOperationAction(ISD::CTLZ, MVT::i16, Expand);
   setOperationAction(ISD::UDIV, MVT::i16, LibCall);
   setOperationAction(ISD::UREM, MVT::i16, LibCall);
   setOperationAction(ISD::SDIV, MVT::i16, LibCall);
