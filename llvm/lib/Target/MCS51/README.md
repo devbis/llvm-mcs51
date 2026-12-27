@@ -1,5 +1,34 @@
 # MCS-51 frame overlay
 
+## Opt-in IAR ABI
+
+`clang -target mcs51 -mabi=iar` selects the IAR 8051 scalar register ABI.
+Without `-mabi=iar`, code generation, the runtime, the startup object, the
+linker script and lld's placement are unaffected by the IAR support. Jump
+tables, bit-test branches, machine outlining, call relaxation and common-flash
+filling are likewise enabled only with it. lld recognizes such a link by the
+`?XSP` symbol, and the driver selects `cc2530_iar.ld`. The current slice
+passes byte arguments in the first available `R1`-`R5` register, word arguments
+in `R3:R2` and `R5:R4`, returns bytes in `R1`, and returns words in
+`R3:R2`/`R5:R4`. It also preserves the IAR virtual registers and `R6`/`R7`.
+The 8051 IAR scalar ABI has no result convention wider than 32 bits. Generic
+64-bit accesses in IAR functions use two 32-bit runtime calls so they do not
+depend on an unsupported `i64` helper return.
+
+Scalar arguments that do not fit the IAR registers use the downward-growing
+XDATA stack through `?XSP`; callers reserve and release the outgoing area, and
+callees load stack arguments from it. For CC2530, `-mabi=iar` selects a matching
+runtime and startup object, reserves 512 bytes at XDATA `0x1d00` through
+`0x1eff`, and initializes `?XSP` to `0x1f00`. The virtual registers `?V0` through
+`?V7` are also exported at direct addresses `0x30` through `0x37` for converted
+IAR library code.
+
+Variadic calls and aggregate arguments or returns remain unsupported. Clang
+locals and spills still use its IDATA hardware stack, so taking the address of
+an automatic object and passing it to IAR code is not supported. Treat this
+option as an ABI bring-up step; it is not yet sufficient to link arbitrary
+Z-Stack code into a CC2530-sized image.
+
 The experimental module pass can move eligible fixed-size local objects into
 one static arena and reuse function ranges when their functions cannot be
 active at the same time. Enable it with `llc -mcs51-overlay`, or through Clang

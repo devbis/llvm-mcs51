@@ -11,7 +11,11 @@ reset:
 .type __mcs51_start,@function
 __mcs51_start:
   /* Keep the hardware stack above register banks and bit-addressable RAM. */
+.ifdef MCS51_IAR
+  mov sp, #(__cc2530_stack_base - 1)
+.else
   mov sp, #127
+.endif
 
   /* Clear XDATA SRAM 0x0000-0x1EFF. 0x1F00-0x1FFF aliases IRAM, which holds
      this loop's own R6/R7 counters, so it is cleared separately below. */
@@ -84,6 +88,11 @@ __mcs51_start:
   mov r5, dph
   mov dptr, #__mcs51_data2_load
   lcall .Lcopy_initialized_data
+
+.ifdef MCS51_IAR
+  /* cc2530_iar_xstack.o replaces the weak stub below and initializes ?XSP. */
+  lcall __mcs51_iar_xstack_init
+.endif
 
   lcall main
 .Lhalt:
@@ -172,3 +181,11 @@ __mcs51_start:
   sjmp .Lcopy_bit_loop
 .Lcopy_bits_done:
   ret
+
+.ifdef MCS51_IAR
+.weak __mcs51_iar_xstack_init
+.type __mcs51_iar_xstack_init,@function
+__mcs51_iar_xstack_init:
+  ret
+.size __mcs51_iar_xstack_init, .-__mcs51_iar_xstack_init
+.endif

@@ -110,6 +110,10 @@ uint32_t __fixunssfsi(float Value) {
   return (Magnitude & ValidMask) | (UINT32_MAX & SaturateMask);
 }
 
+/* These float conversions use compiler-generated 64-bit shifts. The current
+   IAR ABI lowering cannot emit those wide-result libcalls, while its direct
+   64-bit runtime helpers remain available below. */
+#ifndef MCS51_IAR_RUNTIME
 static uint32_t uint64_to_float32_bits(uint64_t Magnitude, uint32_t Sign) {
   if (!Magnitude)
     return 0;
@@ -227,6 +231,7 @@ float __floatundisf(uint64_t Value) {
   Float32Bits Result = {.Bits = uint64_to_float32_bits(Value, 0)};
   return Result.Float;
 }
+#endif
 
 static uint32_t shift_right_jam32(uint32_t Value, unsigned Count) {
   if (!Count)
@@ -344,6 +349,7 @@ float __subsf3(float LHS, float RHS) {
   return __addsf3(LHS, Operand.Float);
 }
 
+#ifndef MCS51_IAR_RUNTIME
 static uint64_t round_shift_right_even64(uint64_t Value, unsigned Count) {
   if (!Count)
     return Value;
@@ -451,6 +457,7 @@ float __mulsf3(float LHS, float RHS) {
   Float32Bits Result = {.Bits = ResultSign | (uint32_t)RoundedSignificand};
   return Result.Float;
 }
+#endif
 
 float __divsf3(float LHS, float RHS) {
   const uint32_t SignMask = UINT32_C(0x80000000);
@@ -1614,6 +1621,88 @@ __asm__(
     "  pop 56\n"
     "  ret\n"
     ".size __mcs51_return_im16, .-__mcs51_return_im16\n");
+
+#ifdef MCS51_IAR_RUNTIME
+#define MCS51_STRINGIFY_INNER(Value) #Value
+#define MCS51_STRINGIFY(Value) MCS51_STRINGIFY_INNER(Value)
+/* In the IAR ABI callee-saved registers live in a separate XDATA save stack
+   (one page, addressed by the 8-bit ?CSP at DPH = __mcs51_iar_csr_page), the
+   way IAR keeps them off the small hardware stack. ?XSP is left alone so the
+   callee still finds its stack arguments at ?XSP. The restore helper is also
+   the tail-return helper because it does not touch the return address. */
+#define MCS51_IAR_SAVE(GROUP, N, BASE) \
+  ".section .text.__mcs51_save_iar_" GROUP MCS51_STRINGIFY(N) ",\"ax\",@progbits\n" \
+  ".globl __mcs51_save_iar_" GROUP MCS51_STRINGIFY(N) "\n" \
+  ".type __mcs51_save_iar_" GROUP MCS51_STRINGIFY(N) ",@function\n" \
+  "__mcs51_save_iar_" GROUP MCS51_STRINGIFY(N) ":\n" \
+  "  push 130\n" \
+  "  push 131\n" \
+  "  mov a, \"?CSP\"\n" \
+  "  clr c\n" \
+  "  subb a, #" MCS51_STRINGIFY(N) "\n" \
+  "  mov \"?CSP\", a\n" \
+  "  mov 130, a\n" \
+  "  mov 131, #__mcs51_iar_csr_page\n" \
+  "  .set __mcs51_csr_reg, " MCS51_STRINGIFY(BASE) "\n" \
+  "  .rept " MCS51_STRINGIFY(N) "\n" \
+  "  mov a, __mcs51_csr_reg\n" \
+  "  movx @dptr, a\n" \
+  "  inc 130\n" \
+  "  .set __mcs51_csr_reg, __mcs51_csr_reg + 1\n" \
+  "  .endr\n" \
+  "  pop 131\n" \
+  "  pop 130\n" \
+  "  ret\n" \
+  ".size __mcs51_save_iar_" GROUP MCS51_STRINGIFY(N) \
+  ", .-__mcs51_save_iar_" GROUP MCS51_STRINGIFY(N) "\n"
+#define MCS51_IAR_RESTORE(GROUP, N, BASE) \
+  ".section .text.__mcs51_restore_iar_" GROUP MCS51_STRINGIFY(N) ",\"ax\",@progbits\n" \
+  ".globl __mcs51_restore_iar_" GROUP MCS51_STRINGIFY(N) "\n" \
+  ".type __mcs51_restore_iar_" GROUP MCS51_STRINGIFY(N) ",@function\n" \
+  "__mcs51_restore_iar_" GROUP MCS51_STRINGIFY(N) ":\n" \
+  "  push 130\n" \
+  "  push 131\n" \
+  "  mov 130, \"?CSP\"\n" \
+  "  mov 131, #__mcs51_iar_csr_page\n" \
+  "  .set __mcs51_csr_reg, " MCS51_STRINGIFY(BASE) "\n" \
+  "  .rept " MCS51_STRINGIFY(N) "\n" \
+  "  movx a, @dptr\n" \
+  "  mov __mcs51_csr_reg, a\n" \
+  "  inc 130\n" \
+  "  .set __mcs51_csr_reg, __mcs51_csr_reg + 1\n" \
+  "  .endr\n" \
+  "  mov \"?CSP\", 130\n" \
+  "  pop 131\n" \
+  "  pop 130\n" \
+  "  ret\n" \
+  ".size __mcs51_restore_iar_" GROUP MCS51_STRINGIFY(N) \
+  ", .-__mcs51_restore_iar_" GROUP MCS51_STRINGIFY(N) "\n"
+#define MCS51_IAR_CSR(GROUP, N, BASE) \
+  MCS51_IAR_SAVE(GROUP, N, BASE) MCS51_IAR_RESTORE(GROUP, N, BASE)
+
+/* The save stack and its pointer are defined by cc2530_iar_xstack.o, which
+   only IAR links use. These helpers clobber only A and C and preserve DPTR. */
+__asm__(MCS51_IAR_CSR("r", 3, 2) MCS51_IAR_CSR("r", 4, 2)
+        MCS51_IAR_CSR("r", 5, 2) MCS51_IAR_CSR("r", 6, 2)
+        MCS51_IAR_CSR("r67_", 2, 6)
+        MCS51_IAR_CSR("im", 3, 56) MCS51_IAR_CSR("im", 4, 56)
+        MCS51_IAR_CSR("im", 5, 56) MCS51_IAR_CSR("im", 6, 56)
+        MCS51_IAR_CSR("im", 7, 56) MCS51_IAR_CSR("im", 8, 56)
+        MCS51_IAR_CSR("im", 9, 56) MCS51_IAR_CSR("im", 10, 56)
+        MCS51_IAR_CSR("im", 11, 56) MCS51_IAR_CSR("im", 12, 56)
+        MCS51_IAR_CSR("im", 13, 56) MCS51_IAR_CSR("im", 14, 56)
+        MCS51_IAR_CSR("im", 15, 56) MCS51_IAR_CSR("im", 16, 56)
+        MCS51_IAR_CSR("im0_", 2, 48) MCS51_IAR_CSR("im0_", 3, 48)
+        MCS51_IAR_CSR("im0_", 4, 48) MCS51_IAR_CSR("im0_", 5, 48)
+        MCS51_IAR_CSR("im0_", 6, 48) MCS51_IAR_CSR("im0_", 7, 48)
+        MCS51_IAR_CSR("im0_", 8, 48));
+
+#undef MCS51_IAR_CSR
+#undef MCS51_IAR_RESTORE
+#undef MCS51_IAR_SAVE
+#undef MCS51_STRINGIFY
+#undef MCS51_STRINGIFY_INNER
+#endif
 #else
 /* Portable versions so the helpers can be tested on the host. */
 uint32_t __ashlsi3(uint32_t Value, int Count) {
@@ -1629,6 +1718,21 @@ int32_t __ashrsi3(int32_t Value, int Count) {
 }
 #endif
 
+#ifdef MCS51_IAR_RUNTIME
+/* 32-bit multiply, called instead of expanding four word multiplies at every
+   use. Shift-and-add keeps this helper compact on the MCS-51, whose hardware
+   multiplier operates on bytes. */
+uint32_t __mulsi3(uint32_t LHS, uint32_t RHS) {
+  uint32_t Product = 0;
+  while (RHS != 0) {
+    if (RHS & 1)
+      Product += LHS;
+    RHS >>= 1;
+    LHS <<= 1;
+  }
+  return Product;
+}
+#else
 /* 32-bit multiply, called instead of expanding four word multiplies at every
    use. Written over byte products so it needs no multiply of its own. */
 uint32_t __mulsi3(uint32_t LHS, uint32_t RHS) {
@@ -1647,6 +1751,7 @@ uint32_t __mulsi3(uint32_t LHS, uint32_t RHS) {
   }
   return Product.Value;
 }
+#endif
 
 uint64_t __muldi3(uint64_t LHS, uint64_t RHS) {
   Word64Bytes Left = {.Value = LHS};
@@ -2119,6 +2224,136 @@ __mcs51_gptr_read_byte(uint8_t AddressLow, uint8_t AddressHigh, uint8_t Tag,
   return *(MCS51IDataPtr)(uint16_t)(uint8_t)Address;
 }
 
+#ifdef MCS51_IAR_RUNTIME
+static __attribute__((noinline)) void
+__mcs51_gptr_write_byte(uint8_t AddressLow, uint8_t AddressHigh,
+                        uint8_t TagAndOffset, uint8_t Value) {
+  uint16_t Address = (uint16_t)AddressLow | ((uint16_t)AddressHigh << 8);
+  // The tag byte's low three bits are unused. Carry the byte offset there so
+  // this private helper stays within the four Clang-ABI byte argument
+  // registers when called by the IAR-ABI runtime.
+  Address += TagAndOffset & 7;
+  if (TagAndOffset & 0x80) {
+    // MCS-51 code memory is read-only. Match the established runtime
+    // behavior for attempts to write through a code-space generic pointer.
+    for (;;) {}
+  }
+  if (!(TagAndOffset & 0x40))
+    *(MCS51XDataPtr)Address = Value;
+  else if (TagAndOffset & 0x20)
+    *(MCS51PDataPtr)(uint16_t)(uint8_t)Address = Value;
+  else
+    *(MCS51IDataPtr)(uint16_t)(uint8_t)Address = Value;
+}
+
+static uint8_t __mcs51_gptr_read_pointer_byte(uint16_t Address,
+                                               uint16_t TagAndPadding,
+                                               uint8_t Offset) {
+  uint8_t AddressLow = (uint8_t)Address;
+  uint8_t AddressHigh = (uint8_t)(Address >> 8);
+  uint8_t Tag = (uint8_t)TagAndPadding;
+  return __mcs51_gptr_read_byte(AddressLow, AddressHigh, Tag, Offset);
+}
+
+static void __mcs51_gptr_write_pointer_byte(uint16_t Address,
+                                             uint16_t TagAndPadding,
+                                             uint8_t Offset, uint8_t Value) {
+  uint8_t AddressLow = (uint8_t)Address;
+  uint8_t AddressHigh = (uint8_t)(Address >> 8);
+  uint8_t TagAndOffset = (uint8_t)TagAndPadding | Offset;
+  __mcs51_gptr_write_byte(AddressLow, AddressHigh, TagAndOffset, Value);
+}
+
+uint16_t __mcs51_gptrget8(uint16_t Address, uint16_t TagAndPadding) {
+  return __mcs51_gptr_read_pointer_byte(Address, TagAndPadding, 0);
+}
+
+uint16_t __mcs51_gptrget16(uint16_t Address, uint16_t TagAndPadding) {
+  return (uint16_t)__mcs51_gptr_read_pointer_byte(Address, TagAndPadding, 0) |
+         ((uint16_t)__mcs51_gptr_read_pointer_byte(Address, TagAndPadding, 1)
+          << 8);
+}
+
+uint32_t __mcs51_gptrget32(uint16_t Address, uint16_t TagAndPadding) {
+  return (uint32_t)__mcs51_gptr_read_pointer_byte(Address, TagAndPadding, 0) |
+         ((uint32_t)__mcs51_gptr_read_pointer_byte(Address, TagAndPadding, 1)
+          << 8) |
+         ((uint32_t)__mcs51_gptr_read_pointer_byte(Address, TagAndPadding, 2)
+          << 16) |
+         ((uint32_t)__mcs51_gptr_read_pointer_byte(Address, TagAndPadding, 3)
+          << 24);
+}
+
+float __mcs51_gptrgetf32(uint16_t Address, uint16_t TagAndPadding) {
+  Float32Bits Value = {
+      .Bits = __mcs51_gptrget32(Address, TagAndPadding)};
+  return Value.Float;
+}
+
+void __mcs51_gptrput8(uint16_t Address, uint16_t TagAndValue) {
+  uint8_t TagAndOffset = (uint8_t)(TagAndValue >> 8);
+  uint8_t Value = (uint8_t)TagAndValue;
+  __mcs51_gptr_write_pointer_byte(Address, TagAndOffset, 0, Value);
+}
+
+void __mcs51_gptrput16(uint16_t Address, uint16_t TagAndPadding,
+                       uint16_t Value) {
+  __mcs51_gptr_write_pointer_byte(Address, TagAndPadding, 0, (uint8_t)Value);
+  __mcs51_gptr_write_pointer_byte(Address, TagAndPadding, 1,
+                                  (uint8_t)(Value >> 8));
+}
+
+void __mcs51_gptrput32(uint16_t Address, uint16_t TagAndPadding,
+                       uint64_t Value) {
+  uint32_t Word = (uint32_t)Value;
+  __mcs51_gptr_write_pointer_byte(Address, TagAndPadding, 0, (uint8_t)Word);
+  __mcs51_gptr_write_pointer_byte(Address, TagAndPadding, 1,
+                                  (uint8_t)(Word >> 8));
+  __mcs51_gptr_write_pointer_byte(Address, TagAndPadding, 2,
+                                  (uint8_t)(Word >> 16));
+  __mcs51_gptr_write_pointer_byte(Address, TagAndPadding, 3,
+                                  (uint8_t)(Word >> 24));
+}
+
+void __mcs51_gptrputf32(uint16_t Address, uint16_t TagAndPadding,
+                        uint64_t ValueBits) {
+  __mcs51_gptrput32(Address, TagAndPadding, ValueBits);
+}
+uint64_t __mcs51_gptrget64(uint8_t AddressLow, uint8_t AddressHigh,
+                           uint8_t Tag, uint8_t Padding) {
+  (void)Padding;
+  return (uint64_t)__mcs51_gptr_read_byte(AddressLow, AddressHigh, Tag, 0) |
+         ((uint64_t)__mcs51_gptr_read_byte(AddressLow, AddressHigh, Tag, 1)
+          << 8) |
+         ((uint64_t)__mcs51_gptr_read_byte(AddressLow, AddressHigh, Tag, 2)
+          << 16) |
+         ((uint64_t)__mcs51_gptr_read_byte(AddressLow, AddressHigh, Tag, 3)
+          << 24) |
+         ((uint64_t)__mcs51_gptr_read_byte(AddressLow, AddressHigh, Tag, 4)
+          << 32) |
+         ((uint64_t)__mcs51_gptr_read_byte(AddressLow, AddressHigh, Tag, 5)
+          << 40) |
+         ((uint64_t)__mcs51_gptr_read_byte(AddressLow, AddressHigh, Tag, 6)
+          << 48) |
+         ((uint64_t)__mcs51_gptr_read_byte(AddressLow, AddressHigh, Tag, 7)
+          << 56);
+}
+
+void __mcs51_gptrput64(uint8_t AddressLow, uint8_t AddressHigh, uint8_t Tag,
+                       uint8_t Padding, uint8_t Value0, uint8_t Value1,
+                       uint8_t Value2, uint8_t Value3, uint8_t Value4,
+                       uint8_t Value5, uint8_t Value6, uint8_t Value7) {
+  (void)Padding;
+  __mcs51_gptr_write_byte(AddressLow, AddressHigh, Tag, Value0);
+  __mcs51_gptr_write_byte(AddressLow, AddressHigh, Tag | 1, Value1);
+  __mcs51_gptr_write_byte(AddressLow, AddressHigh, Tag | 2, Value2);
+  __mcs51_gptr_write_byte(AddressLow, AddressHigh, Tag | 3, Value3);
+  __mcs51_gptr_write_byte(AddressLow, AddressHigh, Tag | 4, Value4);
+  __mcs51_gptr_write_byte(AddressLow, AddressHigh, Tag | 5, Value5);
+  __mcs51_gptr_write_byte(AddressLow, AddressHigh, Tag | 6, Value6);
+  __mcs51_gptr_write_byte(AddressLow, AddressHigh, Tag | 7, Value7);
+}
+#else
 static __attribute__((noinline)) void
 __mcs51_gptr_write_byte(uint8_t AddressLow, uint8_t AddressHigh, uint8_t Tag,
                         uint8_t Offset, uint8_t Value) {
@@ -2237,3 +2472,4 @@ void __mcs51_gptrputf32(uint8_t AddressLow, uint8_t AddressHigh, uint8_t Tag,
   __mcs51_gptrput32(AddressLow, AddressHigh, Tag, Padding, Value0, Value1,
                     Value2, Value3);
 }
+#endif
