@@ -298,14 +298,59 @@ bool MCS51::relaxOnce(int Pass) const {
     return false;
   SmallVector<InputSection *, 0> Storage;
   bool Changed = false;
+  const bool IAR = isMCS51IARLink(ctx);
   for (OutputSection *OSec : ctx.outputSections) {
     if (!(OSec->flags & SHF_EXECINSTR))
       continue;
     for (InputSection *Sec : getInputSections(*OSec, Storage)) {
+      // Converted IAR code keeps its conditional and short branches as
+      // assembler-resolved bytes without relocations, so shrinking a call in
+      // such a section would leave those branches off target.
+      if (Sec->name.starts_with(".mcs51.autobank.iar_") ||
+          Sec->name.starts_with(".text.__mcs51_iarcode_"))
+        continue;
       MutableArrayRef<Relocation> Relocs = Sec->relocs();
+      auto isRelaxableCodeTransfer = [&](const Relocation &R) {
+        if (!IAR || R.type != R_8051_16_BE || !R.sym || R.offset == 0 ||
+            R.offset >= Sec->content().size())
+          return false;
+        // Relocation may bypass this trampoline and redirect directly to its
+        // callee after bank placement. Until that final target is known, the
+        // trampoline's page is not a safe basis for shortening the transfer.
+        if (R.sym->getName().starts_with("__mcs51_bankcall_"))
+          return false;
+        uint8_t Opcode = Sec->content()[R.offset - 1];
+        if (Opcode != 0x12 && Opcode != 0x02) // LCALL or LJMP
+          return false;
+        auto *Target = dyn_cast<Defined>(R.sym);
+        auto *TargetInput =
+            Target ? dyn_cast_or_null<InputSection>(Target->section) : nullptr;
+        if (!TargetInput || !(TargetInput->flags & SHF_EXECINSTR))
+          return false;
+        if (Target->isFunc() && findMCS51MandatoryBankThunk(ctx, *Target))
+          return false;
+        // Adjacent LJMPs are a table indexed with a 3-byte stride by
+        // "jmp @a+dptr"; shortening an entry would move all later ones.
+        if (Opcode == 0x02 &&
+            llvm::any_of(Relocs, [&](const Relocation &Other) {
+              return Other.type == R_8051_16_BE && Other.offset > 0 &&
+                     Other.offset < Sec->content().size() &&
+                     (Other.offset + 3 == R.offset ||
+                      R.offset + 3 == Other.offset) &&
+                     Sec->content()[Other.offset - 1] == 0x02;
+            }))
+          return false;
+        return true;
+      };
       if (Pass == 0) {
-        bool HasRelaxable = llvm::any_of(
-            Relocs, [](const Relocation &R) { return R.type == R_8051_RELAX; });
+        bool HasRelaxable = llvm::any_of(Relocs, [&](const Relocation &R) {
+          if (R.type == R_8051_RELAX ||
+              (IAR && (R.type == R_8051_DPTR16 ||
+                       R.type == R_8051_DPTR16_XDATA ||
+                       R.type == R_8051_DPTR16_CODE)))
+            return true;
+          return isRelaxableCodeTransfer(R);
+        });
         if (!HasRelaxable)
           continue;
         Sec->relaxAux = make<RelaxAux>();
@@ -401,6 +446,36 @@ bool MCS51::relaxOnce(int Pass) const {
               HavePrevious = false;
             }
           }
+        } else if (isRelaxableCodeTransfer(R)) {
+          // Direct transfers within a bank can use the two-byte ACALL/AJMP
+          // encoding when the destination is in the same 2 KiB page. This
+          // also covers local basic-block jumps, whose relocations name their
+          // input section rather than a function symbol. Removing one byte
+          // lets the normal address assignment loop account for the shorter
+          // instruction.
+          auto *target = dyn_cast<Defined>(R.sym);
+          auto *targetInput =
+              target ? dyn_cast_or_null<InputSection>(target->section)
+                     : nullptr;
+          unsigned targetBank =
+              targetInput ? getMCS51CodeBank(targetInput->getOutputSection())
+                          : 0;
+          unsigned callerBank = getMCS51CodeBank(Sec->getOutputSection());
+          // R.offset points to the high byte after the opcode. The shortened
+          // instruction is two bytes long, so its next PC is one byte past
+          // that relocation field (opcode + 2), not two bytes past it.
+          uint64_t opcodeVA = Sec->getVA() + R.offset - 1 - Delta;
+          uint64_t destinationVA =
+              Sec->getRelocTargetVA(ctx, R, opcodeVA);
+          uint64_t targetOffset;
+          if (getMCS51SectionTargetOffset(R, Sec, targetOffset))
+            destinationVA -= getMCS51RemovedBefore(
+                Relocs, Aux.relocDeltas.get(), targetOffset);
+          uint64_t nextPC = opcodeVA + 2;
+          if (targetInput && targetBank == callerBank &&
+              (destinationVA & ~uint64_t(0x7ff)) ==
+                  (nextPC & ~uint64_t(0x7ff)))
+            Remove = 1;
         }
         for (; !Anchors.empty() && Anchors.front().offset <= R.offset;
              Anchors = Anchors.drop_front()) {
@@ -440,6 +515,18 @@ void MCS51::finalizeRelax(int Passes) const {
       ArrayRef<uint8_t> Old = Sec->content();
       uint32_t TotalRemoved =
           Relocs.empty() ? 0 : Aux.relocDeltas[Relocs.size() - 1];
+
+      // Section-symbol relocations encode the target's original section offset
+      // in the addend. Keep those targets pointed at the same byte after code
+      // has been shortened.
+      for (Relocation &R : Relocs) {
+        uint64_t TargetOffset;
+        if (isMCS51IARLink(ctx) &&
+            getMCS51SectionTargetOffset(R, Sec, TargetOffset))
+          R.addend -= getMCS51RemovedBefore(Relocs, Aux.relocDeltas.get(),
+                                            TargetOffset);
+      }
+
       if (!TotalRemoved)
         continue;
       uint8_t *New = ctx.bAlloc.Allocate<uint8_t>(Old.size() - TotalRemoved);
@@ -452,15 +539,30 @@ void MCS51::finalizeRelax(int Passes) const {
         PreviousDelta = Delta;
         if (!RemovedHere)
           continue;
-        size_t OpcodeOffset = R.offset - 1;
+        // Keep the input offset: R.offset is rewritten below for an 11-bit
+        // relocation, while Src must continue to index the original bytes.
+        size_t OriginalRelocOffset = R.offset;
+        size_t OpcodeOffset = OriginalRelocOffset - 1;
         size_t CopySize = OpcodeOffset - Src;
         std::memcpy(New + Dst, Old.data() + Src, CopySize);
         Dst += CopySize;
-        New[Dst++] = 0xa3; // INC DPTR replaces MOV DPTR,#symbol.
-        Src = R.offset + 2;
-        R.type = R_8051_NONE;
-        if (I + 1 < Relocs.size() && Relocs[I + 1].type == R_8051_RELAX)
-          Relocs[I + 1].type = R_8051_NONE;
+        if (RemovedHere == 1) {
+          // Replace LCALL/LJMP (opcode, high address, low address) with
+          // ACALL/AJMP (opcode, low address). R.offset already points at the
+          // low byte in the shortened instruction after earlier removals.
+          New[Dst++] = Old[OpcodeOffset] == 0x12 ? 0x11 : 0x01;
+          New[Dst++] = Old[OriginalRelocOffset + 1];
+          R.type = R_8051_11;
+          R.offset = OpcodeOffset;
+        } else {
+          New[Dst++] = 0xa3; // INC DPTR replaces MOV DPTR,#symbol.
+          Src = OriginalRelocOffset + 2;
+          R.type = R_8051_NONE;
+          if (I + 1 < Relocs.size() && Relocs[I + 1].type == R_8051_RELAX)
+            Relocs[I + 1].type = R_8051_NONE;
+        }
+        if (RemovedHere == 1)
+          Src = OriginalRelocOffset + 2;
       }
       std::memcpy(New + Dst, Old.data() + Src, Old.size() - Src);
       Sec->content_ = New;
@@ -611,10 +713,11 @@ void MCS51::relocateAlloc(InputSection &sec, uint8_t *buf) const {
               ctx, *rel.sym, getMCS51CodeBank(sec.getOutputSection())))
         val = *direct;
     unsigned targetBank = 0;
+    Defined *target = nullptr;
     if (rel.sym) {
       // The assembler rewrites references to local functions against their
       // STT_SECTION symbol, so the callee bank cannot depend on isFunc().
-      auto *target = dyn_cast<Defined>(rel.sym);
+      target = dyn_cast<Defined>(rel.sym);
       auto *targetInput =
           target ? dyn_cast_or_null<InputSection>(target->section) : nullptr;
       if (targetInput && (targetInput->flags & SHF_EXECINSTR))
@@ -684,12 +787,18 @@ void MCS51::relocateAlloc(InputSection &sec, uint8_t *buf) const {
     if (funcTarget) {
       unsigned callerBank = getMCS51CodeBank(sec.getOutputSection());
       if (rel.type == R_8051_11 && targetBank != callerBank)
-        Err(ctx) << "MCS-51 AJMP/ACALL cannot cross from bank " << callerBank
+        Err(ctx) << sec.getLocation(rel.offset)
+                 << "MCS-51 AJMP/ACALL cannot cross from bank " << callerBank
                  << " to bank " << targetBank << " for function '"
                  << rel.sym->getName() << "'";
       bool isLongCall = rel.type == R_8051_16_BE &&
                         (sec.flags & SHF_EXECINSTR) && rel.offset > 0 &&
                         sec.content()[rel.offset - 1] == 0x12;
+      bool isLongJump = rel.type == R_8051_16_BE &&
+                        (sec.flags & SHF_EXECINSTR) && rel.offset > 0 &&
+                        sec.content()[rel.offset - 1] == 0x02;
+      bool isDirectCodeTransfer =
+          rel.type == R_8051_11 || isLongCall || isLongJump;
       bool isFunctionAddress =
           (rel.type == R_8051_16 || rel.type == R_8051_DPTR16 ||
            (IAR && (rel.type == R_8051_LO8 || rel.type == R_8051_HI8))) &&
@@ -732,8 +841,8 @@ void MCS51::relocateAlloc(InputSection &sec, uint8_t *buf) const {
     if (rel.type == R_8051_11) {
       checkUInt(ctx, loc, val, 16, rel);
       if ((val & ~uint64_t(0x7ff)) != ((place + 2) & ~uint64_t(0x7ff)))
-        Err(ctx)
-            << "MCS-51 AJMP/ACALL target is outside the current 2 KiB page";
+        Err(ctx) << sec.getLocation(rel.offset)
+                 << "MCS-51 AJMP/ACALL target is outside the current 2 KiB page";
       loc[0] = (loc[0] & 0x1f) | ((val >> 3) & 0xe0);
       loc[1] = static_cast<uint8_t>(val);
       continue;
