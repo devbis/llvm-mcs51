@@ -1,0 +1,134 @@
+# RUN: llc -mtriple=mcs51 -mcpu=cc2530 -run-pass=branch-relaxation -verify-machineinstrs %s -o - | FileCheck %s
+
+# The jump table dispatcher between the branch and its target is 28 bytes, so
+# with the 102 bytes before it the target is out of the range of JZ.
+# CHECK-LABEL: name: over_dispatcher
+# CHECK: JNZ
+# CHECK: LJMP %bb.2
+---
+name: over_dispatcher
+tracksRegLiveness: true
+jumpTable:
+  kind: inline
+  entries:
+    - id: 0
+      blocks: ['%bb.2', '%bb.3']
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $a, $ip0
+    JZ %bb.2, implicit $a
+
+  bb.1:
+    successors: %bb.2, %bb.3
+    liveins: $a, $ip0
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    INC_A implicit-def $a, implicit $a
+    BR_JT $ip0, %jump-table.0, implicit-def $a, implicit-def $b, implicit-def $c, implicit-def $dptr, implicit-def $r6, implicit-def $r7
+
+  bb.2:
+    RET
+
+  bb.3:
+    RET
+...
