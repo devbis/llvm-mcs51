@@ -16,15 +16,14 @@
 
 namespace llvm {
 
-/// Return the CC2530 flash bank encoded by a section named .bankN.*.
+/// Return the CC2530 flash bank encoded by a section named .bankN or .bankN.*,
+/// the names that cc2530.ld places in bank N.
 /// Bank zero is reserved for the common/root image and means "not banked".
 inline unsigned getMCS51CodeBank(StringRef Section) {
   if (!Section.starts_with(".bank"))
     return 0;
   Section = Section.drop_front(5);
   size_t Dot = Section.find('.');
-  if (Dot == StringRef::npos)
-    return 0;
   unsigned Bank = 0;
   if (Section.take_front(Dot).getAsInteger(10, Bank) || Bank < 1 || Bank > 7)
     return 0;
