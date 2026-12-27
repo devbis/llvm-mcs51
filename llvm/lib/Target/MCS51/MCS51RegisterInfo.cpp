@@ -17,13 +17,15 @@ using namespace llvm;
 MCS51RegisterInfo::MCS51RegisterInfo() : MCS51GenRegisterInfo(MCS51::PC) {}
 
 const MCPhysReg *
-MCS51RegisterInfo::getCalleeSavedRegs(const MachineFunction *) const {
-  return CSR_MCS51_SaveList;
+MCS51RegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
+  bool UseIARABI = MF && usesMCS51IARABI(MF->getFunction());
+  return UseIARABI ? CSR_MCS51_IAR_SaveList : CSR_MCS51_SaveList;
 }
 
 const uint32_t *MCS51RegisterInfo::getCallPreservedMask(
-    const MachineFunction &, CallingConv::ID) const {
-  return CSR_MCS51_RegMask;
+    const MachineFunction &MF, CallingConv::ID) const {
+  return usesMCS51IARABI(MF.getFunction()) ? CSR_MCS51_IAR_RegMask
+                                           : CSR_MCS51_RegMask;
 }
 
 BitVector MCS51RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
@@ -42,9 +44,73 @@ BitVector MCS51RegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   return Reserved;
 }
 
+// Whether MI names R1 as an operand, as opposed to the implicit uses and
+// definitions that frame accesses declare for addressing the frame.
+static bool hasExplicitR1(const MachineInstr &MI, bool IsDef) {
+  return llvm::any_of(MI.operands(), [IsDef](const MachineOperand &MO) {
+    return MO.isReg() && !MO.isImplicit() && MO.isDef() == IsDef &&
+           MO.getReg() == MCS51::R1;
+  });
+}
+
+// R1 is reserved for frame accesses, but the IAR ABI also passes and returns
+// bytes in it. Return whether such a value is still needed at or after MI.
+// Reserved registers have no block live-ins; these values stay within a block.
+static bool holdsABIByteInR1(MachineBasicBlock::iterator MI,
+                             const TargetRegisterInfo &TRI) {
+  MachineBasicBlock &MBB = *MI->getParent();
+  bool Live = false;
+  for (auto It = MBB.end(); It != MI;) {
+    --It;
+    if (It->isDebugInstr())
+      continue;
+    // Frame accesses that are still pseudos declare R1 as clobbered, but
+    // their expansion preserves a live value.
+    bool IsFrameAccess = llvm::any_of(
+        It->operands(), [](const MachineOperand &MO) { return MO.isFI(); });
+    if (IsFrameAccess ? hasExplicitR1(*It, /*IsDef=*/true)
+                      : It->modifiesRegister(MCS51::R1, &TRI))
+      Live = false;
+    if (IsFrameAccess ? hasExplicitR1(*It, /*IsDef=*/false)
+                      : It->readsRegister(MCS51::R1, &TRI))
+      Live = true;
+  }
+  return Live;
+}
+
 bool MCS51RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator MI,
                                             int SPAdj, unsigned FIOperandNum,
                                             RegScavenger *) const {
+  MachineBasicBlock &MBB = *MI->getParent();
+  MachineFunction &MF = *MBB.getParent();
+  // FRAMEADDR_R1 is asked to leave the address in R1.
+  // Functions of an IAR module with the local Clang ABI also call IAR
+  // functions, so this does not depend on the ABI of MF.
+  if (!isMCS51IARModule(*MF.getFunction().getParent()) ||
+      MI->getOpcode() == MCS51::FRAMEADDR_R1 ||
+      hasExplicitR1(*MI, /*IsDef=*/true) || !holdsABIByteInR1(MI, *this))
+    return expandFrameIndex(MI, SPAdj, FIOperandNum, nullptr);
+
+  const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
+  const DebugLoc DL = MI->getDebugLoc();
+  auto Next = std::next(MI);
+  MachineInstr *SaveR1 = BuildMI(MBB, MI, DL, TII.get(MCS51::PUSH_DIRECT))
+      .addImm(0x01)
+      .addReg(MCS51::SP, RegState::ImplicitDefine)
+      .addReg(MCS51::SP, RegState::Implicit)
+      .addReg(MCS51::R1, RegState::Implicit);
+  expandFrameIndex(MI, SPAdj, FIOperandNum, SaveR1);
+  BuildMI(MBB, Next, DL, TII.get(MCS51::POP_DIRECT))
+      .addImm(0x01)
+      .addReg(MCS51::SP, RegState::ImplicitDefine)
+      .addReg(MCS51::SP, RegState::Implicit)
+      .addReg(MCS51::R1, RegState::ImplicitDefine);
+  return true;
+}
+
+bool MCS51RegisterInfo::expandFrameIndex(MachineBasicBlock::iterator MI,
+                                         int SPAdj, unsigned FIOperandNum,
+                                         const MachineInstr *SaveR1) const {
   auto PairLo = [&](Register Pair) { return getSubReg(Pair, MCS51::sub_lo); };
   auto PairHi = [&](Register Pair) { return getSubReg(Pair, MCS51::sub_hi); };
 
@@ -74,7 +140,7 @@ bool MCS51RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator MI,
   if (CallState && CallState->Active) {
     FrameSPAdj = CallState->SPAdj;
     bool InCallSequence = true;
-    for (auto It = MBB.begin(); It != MI; ++It) {
+    for (auto It = MBB.begin(); It != MI && &*It != SaveR1; ++It) {
       if (It->getOpcode() == MCS51::ADJCALLSTACKDOWN) {
         InCallSequence = true;
         FrameSPAdj = 0;
@@ -87,6 +153,9 @@ bool MCS51RegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator MI,
     }
   }
   Offset += FrameSPAdj;
+  // The push that preserves R1 moved SP one byte further from the frame.
+  if (SaveR1)
+    Offset += MF.getSubtarget().getInstrInfo()->getSPAdjust(*SaveR1);
   bool UsesDirectWordTransfer = false;
   if (Offset < -256 || Offset > 255)
     report_fatal_error("MCS-51 stack frame exceeds 256-byte displacement");

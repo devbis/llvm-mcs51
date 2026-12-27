@@ -94,6 +94,16 @@ void MCS51InstrInfo::copyPhysReg(MachineBasicBlock &MBB,
     MoveImagByte(ImagHi(DestReg), ImagHi(SrcReg), KillSrc);
     return;
   }
+  if (IsImagPair(DestReg) && IsPair(SrcReg)) {
+    MoveImagByte(ImagLo(DestReg), Lo(SrcReg), KillSrc);
+    MoveImagByte(ImagHi(DestReg), Hi(SrcReg), KillSrc);
+    return;
+  }
+  if (IsPair(DestReg) && IsImagPair(SrcReg)) {
+    MoveImagByte(Lo(DestReg), ImagLo(SrcReg), KillSrc);
+    MoveImagByte(Hi(DestReg), ImagHi(SrcReg), KillSrc);
+    return;
+  }
   if (DestReg == MCS51::DPTR && IsImagPair(SrcReg)) {
     MoveImagByte(MCS51::DPL, ImagLo(SrcReg), KillSrc);
     MoveImagByte(MCS51::DPH, ImagHi(SrcReg), KillSrc);
@@ -240,6 +250,7 @@ void MCS51InstrInfo::storeRegToStackSlot(
   // The allocator also asks for subclasses of the word class when a
   // subregister restricts the possible pairs.
   bool IsWord = MCS51::MCS51GPR16RegClass.hasSubClassEq(RC) ||
+                MCS51::MCS51IARGPR16RegClass.hasSubClassEq(RC) ||
                 MCS51::MCS51PTRRegClass.hasSubClassEq(RC);
   if (!IsByte && !IsImagByte && !IsIndirectByte && !IsAccumulator && !IsWord)
     report_fatal_error(Twine("unsupported MCS-51 spill register class ") +
@@ -274,6 +285,7 @@ void MCS51InstrInfo::loadRegFromStackSlot(
   // The allocator also asks for subclasses of the word class when a
   // subregister restricts the possible pairs.
   bool IsWord = MCS51::MCS51GPR16RegClass.hasSubClassEq(RC) ||
+                MCS51::MCS51IARGPR16RegClass.hasSubClassEq(RC) ||
                 MCS51::MCS51PTRRegClass.hasSubClassEq(RC);
   if ((!IsByte && !IsImagByte && !IsIndirectByte && !IsAccumulator &&
        !IsWord) ||
@@ -328,6 +340,27 @@ int MCS51InstrInfo::getSPAdjust(const MachineInstr &MI) const {
 
 bool MCS51InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
   unsigned Opcode = MI.getOpcode();
+  if (Opcode == MCS51::XSP_RESTORE) {
+    MachineBasicBlock &MBB = *MI.getParent();
+    const DebugLoc &DL = MI.getDebugLoc();
+    int64_t Amount = MI.getOperand(0).getImm();
+    auto I = MI.getIterator();
+    // ?XSP is a little-endian pair that the linker places in DATA.
+    auto XSP = [](int Offset) {
+      MachineOperand MO = MachineOperand::CreateES("?XSP");
+      MO.setOffset(Offset);
+      return MO;
+    };
+    BuildMI(MBB, I, DL, get(MCS51::MOV_A_DIRECT), MCS51::A).add(XSP(0));
+    BuildMI(MBB, I, DL, get(MCS51::ADD_A_IMM), MCS51::A).addImm(Amount & 0xff);
+    BuildMI(MBB, I, DL, get(MCS51::MOV_DIRECT_A)).add(XSP(0));
+    BuildMI(MBB, I, DL, get(MCS51::MOV_A_DIRECT), MCS51::A).add(XSP(1));
+    BuildMI(MBB, I, DL, get(MCS51::ADDC_A_IMM), MCS51::A)
+        .addImm((Amount >> 8) & 0xff);
+    BuildMI(MBB, I, DL, get(MCS51::MOV_DIRECT_A)).add(XSP(1));
+    MI.eraseFromParent();
+    return true;
+  }
   if (Opcode == MCS51::LDI16) {
     MachineBasicBlock &MBB = *MI.getParent();
     const DebugLoc &DL = MI.getDebugLoc();

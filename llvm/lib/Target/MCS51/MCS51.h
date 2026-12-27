@@ -12,8 +12,14 @@
 namespace llvm {
 
 class PassRegistry;
+class Function;
+class Module;
 void initializeMCS51AsmPrinterPass(PassRegistry &);
 void initializeMCS51DAGToDAGISelLegacyPass(PassRegistry &);
+bool usesMCS51IARABI(const Function &F);
+// Whether M was built with -mabi=iar. Everything that differs from the default
+// ABI, optimizations included, depends on this.
+bool isMCS51IARModule(const Module &M);
 
 namespace MCS51 {
 

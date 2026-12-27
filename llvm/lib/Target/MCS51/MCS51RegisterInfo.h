@@ -25,6 +25,11 @@ public:
   bool eliminateFrameIndicesBackwards() const override { return false; }
   Register getFrameRegister(const MachineFunction &MF) const override;
   const TargetRegisterClass *getPointerRegClass(unsigned Kind = 0) const override;
+
+private:
+  bool expandFrameIndex(MachineBasicBlock::iterator MI, int SPAdj,
+                        unsigned FIOperandNum,
+                        const MachineInstr *SaveR1) const;
 };
 
 } // namespace llvm

@@ -1,4 +1,7 @@
 #include "MCS51Subtarget.h"
+#include "MCS51.h"
+#include "llvm/IR/Function.h"
+#include "llvm/IR/Module.h"
 #include "llvm/IR/RuntimeLibcalls.h"
 
 #define DEBUG_TYPE "mcs51-subtarget"
@@ -8,6 +11,19 @@
 #include "MCS51GenSubtargetInfo.inc"
 
 using namespace llvm;
+
+bool llvm::usesMCS51IARABI(const Function &F) {
+  return F.getFnAttribute("mcs51-abi").getValueAsString() == "iar";
+}
+
+bool llvm::isMCS51IARModule(const Module &M) {
+  // Private IAR functions carry the "clang" value, and functions that a pass
+  // creates carry none, so look at the module as a whole.
+  return M.getGlobalVariable("?XSP") ||
+         llvm::any_of(M, [](const Function &F) {
+           return F.hasFnAttribute("mcs51-abi");
+         });
+}
 
 MCS51Subtarget::MCS51Subtarget(const Triple &TT, StringRef CPU, StringRef FS,
                              const TargetMachine &TM)
